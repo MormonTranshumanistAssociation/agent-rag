@@ -55,8 +55,11 @@ Natural-language questions and arbitrary punctuation (`?`, `"`, `D&C 93:33`, unb
 agent-rag verify-quote \
   subjects/provo-assembly/exports/sovereign/provo-assembly.sqlite \
   --quote "The assembly adopted step-free access for all public sessions" \
+  --manifest subjects/provo-assembly/exports/sovereign/manifest.json \
   --json
 ```
+
+Pass `--expected-sha256 <corpus_sha256>` or `--manifest <path/to/manifest.json>` on `search` or `verify-quote` to pin a trusted external digest so even full-database hash recomputation inside the `.sqlite` file is detected and rejected.
 
 Exit codes for `agent-rag verify-quote`:
 

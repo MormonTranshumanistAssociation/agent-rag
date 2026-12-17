@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -7,9 +8,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Sequence, Set, Tuple
 from urllib.parse import quote
 
 import yaml
@@ -18,9 +20,10 @@ from .models import VALID_SOURCE_TYPES
 from .subject_pack import load_subject_pack, validate_subject_pack
 
 
-SOVEREIGN_SCHEMA_VERSION = "1"
+SOVEREIGN_SCHEMA_VERSION = "2"
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ELLIPSIS_SPLICE_PATTERN = re.compile(r"(?:\.\s*\.\s*\.|\u2026|\[\s*(?:\.\.\.|\u2026)\s*\])")
+PARAGRAPH_BREAK_PATTERN = re.compile(r"\n(?:[ \t]*\n)+")
 
 QUESTION_STOPWORDS: Set[str] = {
     "a",
@@ -235,13 +238,55 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _atomic_write_text(target_path: Path, content: str) -> None:
+    tmp_fd, tmp_raw = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_raw)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def _atomic_copy_file(src_path: Path, dst_path: Path) -> None:
+    tmp_fd, tmp_raw = tempfile.mkstemp(
+        dir=str(dst_path.parent),
+        prefix=f".{dst_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_raw)
+    try:
+        shutil.copy2(src_path, tmp_path)
+        with tmp_path.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dst_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
 def split_paragraphs(document_id: str, text: str, base_locator: str = "") -> List[ParagraphSpan]:
-    """Split normalized document text into numbered paragraphs preserving exact slice offsets."""
+    """Split document text across blank lines (including horizontal-whitespace blank lines) with exact slices."""
+    raw_ranges: List[Tuple[int, int]] = []
+    cursor = 0
+    for match in PARAGRAPH_BREAK_PATTERN.finditer(text):
+        break_start, break_end = match.span()
+        raw_ranges.append((cursor, break_start))
+        cursor = break_end
+    raw_ranges.append((cursor, len(text)))
+
     spans: List[ParagraphSpan] = []
     paragraph_number = 0
-
-    for match in re.finditer(r"(?:[^\n]|\n(?!\n))+", text):
-        start, end = match.span()
+    for start, end in raw_ranges:
         while start < end and text[start].isspace():
             start += 1
         while end > start and text[end - 1].isspace():
@@ -265,6 +310,84 @@ def split_paragraphs(document_id: str, text: str, base_locator: str = "") -> Lis
         )
 
     return spans
+
+
+def _compute_corpus_sha256(
+    source_entries: Sequence[Dict[str, Any]],
+    document_entries: Sequence[Dict[str, Any]],
+) -> str:
+    lines: List[str] = []
+    for entry in source_entries:
+        lines.append(json.dumps(entry, sort_keys=True, ensure_ascii=False))
+    for entry in document_entries:
+        lines.append(json.dumps(entry, sort_keys=True, ensure_ascii=False))
+    return _sha256_text("\n".join(lines))
+
+
+def _canonical_source_entry(
+    *,
+    source_id: str,
+    title: str,
+    author: str,
+    publication_year: int | None,
+    source_type: str,
+    genre: str,
+    url: str,
+    rights: str,
+    edition: str,
+    locator: str,
+) -> Dict[str, Any]:
+    return {
+        "record_kind": "source",
+        "id": source_id,
+        "title": title,
+        "author": author,
+        "publication_year": publication_year,
+        "source_type": source_type,
+        "genre": genre,
+        "url": url,
+        "rights": rights,
+        "edition": edition,
+        "locator": locator,
+    }
+
+
+def _canonical_document_entry(
+    *,
+    document_id: str,
+    source_id: str,
+    work_title: str,
+    document_title: str,
+    author: str,
+    composed_year: int | None,
+    publication_year: int | None,
+    source_type: str,
+    rights: str,
+    url: str,
+    edition: str,
+    locator: str,
+    superseded_by: str,
+    sha256: str,
+    paragraphs: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "record_kind": "document",
+        "document_id": document_id,
+        "source_id": source_id,
+        "work_title": work_title,
+        "document_title": document_title,
+        "author": author,
+        "composed_year": composed_year,
+        "publication_year": publication_year,
+        "source_type": source_type,
+        "rights": rights,
+        "url": url,
+        "edition": edition,
+        "locator": locator,
+        "superseded_by": superseded_by,
+        "sha256": sha256,
+        "paragraphs": list(paragraphs),
+    }
 
 
 def _resolve_sqlite_path(index_path: Path | str) -> Path:
@@ -296,68 +419,327 @@ def _connect_readonly(index_path: Path | str) -> sqlite3.Connection:
     if not posix_path.startswith("/"):
         posix_path = "/" + posix_path
     encoded_path = quote(posix_path, safe="/:")
-    conn = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(
+        f"file:{encoded_path}?mode=ro",
+        uri=True,
+        isolation_level=None,
+    )
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _verify_corpus_and_documents(conn: sqlite3.Connection) -> Dict[str, Any]:
+@contextlib.contextmanager
+def _readonly_snapshot_transaction(index_path: Path | str) -> Iterator[sqlite3.Connection]:
+    """Pin a single consistent read-only SQLite transaction across integrity verification and querying."""
+    conn = _connect_readonly(index_path)
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        conn.close()
+
+
+def _resolve_external_trust_expectations(
+    *,
+    index_path: Path | str,
+    expected_corpus_sha256: str | None = None,
+    manifest_path: Path | str | None = None,
+) -> str | None:
+    resolved_expected = expected_corpus_sha256.strip().lower() if expected_corpus_sha256 else None
+
+    if manifest_path is not None:
+        m_path = Path(manifest_path)
+        if not m_path.is_file():
+            raise SovereignIntegrityError(f"Trusted manifest file not found: {m_path}")
+        try:
+            manifest_data = json.loads(m_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SovereignIntegrityError(f"Could not parse trusted manifest {m_path}: {exc}") from exc
+
+        if not isinstance(manifest_data, dict):
+            raise SovereignIntegrityError(f"Trusted manifest {m_path} must contain a JSON object")
+
+        manifest_corpus_sha = str(manifest_data.get("corpus_sha256") or "").strip().lower()
+        if not manifest_corpus_sha:
+            raise SovereignIntegrityError(f"Trusted manifest {m_path} is missing corpus_sha256")
+
+        if resolved_expected is not None and resolved_expected != manifest_corpus_sha:
+            raise SovereignIntegrityError(
+                f"Expected corpus SHA-256 ({resolved_expected}) conflicts with manifest ({manifest_corpus_sha})"
+            )
+        resolved_expected = manifest_corpus_sha
+
+        manifest_index_sha = str(manifest_data.get("index_sha256") or "").strip().lower()
+        if manifest_index_sha:
+            resolved_db = _resolve_sqlite_path(index_path)
+            actual_index_sha = _sha256_file(resolved_db).lower()
+            if actual_index_sha != manifest_index_sha:
+                raise SovereignIntegrityError(
+                    f"SQLite file SHA-256 mismatch against trusted manifest "
+                    f"(expected {manifest_index_sha}, got {actual_index_sha})"
+                )
+
+    return resolved_expected
+
+
+def _verify_corpus_and_documents(
+    conn: sqlite3.Connection,
+    *,
+    expected_corpus_sha256: str | None = None,
+) -> Dict[str, Any]:
     meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
     meta = {str(row["key"]): str(row["value"]) for row in meta_rows}
-    expected_corpus_sha = meta.get("corpus_sha256", "")
-    if not expected_corpus_sha:
+    stored_corpus_sha = meta.get("corpus_sha256", "").strip().lower()
+    if not stored_corpus_sha:
         raise SovereignIntegrityError("Missing corpus_sha256 in snapshot metadata")
 
-    doc_rows = conn.execute(
-        "SELECT document_id, source_id, source_type, rights, edition, superseded_by, sha256, text "
-        "FROM documents ORDER BY document_id ASC"
+    if expected_corpus_sha256 is not None:
+        normalized_expected = expected_corpus_sha256.strip().lower()
+        if stored_corpus_sha != normalized_expected:
+            raise SovereignIntegrityError(
+                f"Snapshot corpus_sha256 ({stored_corpus_sha}) does not match trusted expected digest "
+                f"({normalized_expected})"
+            )
+
+    source_rows = conn.execute(
+        """
+        SELECT
+            source_id, title, author, publication_year, source_type,
+            genre, url, rights, edition, locator
+        FROM sources
+        ORDER BY source_id ASC
+        """
     ).fetchall()
 
-    manifest_lines: List[str] = []
-    for row in doc_rows:
-        expected = str(row["sha256"])
-        actual = _sha256_text(str(row["text"]))
-        if actual != expected:
-            raise SovereignIntegrityError(
-                f"Document '{row['document_id']}' failed SHA-256 integrity check "
-                f"(expected {expected}, got {actual})"
-            )
-        manifest_lines.append(
-            json.dumps(
-                {
-                    "document_id": str(row["document_id"]),
-                    "source_id": str(row["source_id"]),
-                    "source_type": str(row["source_type"]),
-                    "rights": str(row["rights"]),
-                    "edition": str(row["edition"]),
-                    "superseded_by": str(row["superseded_by"]),
-                    "sha256": expected,
-                },
-                sort_keys=True,
-                ensure_ascii=False,
+    known_sources: Set[str] = set()
+    source_entries: List[Dict[str, Any]] = []
+    for s_row in source_rows:
+        s_id = str(s_row["source_id"])
+        known_sources.add(s_id)
+        source_entries.append(
+            _canonical_source_entry(
+                source_id=s_id,
+                title=str(s_row["title"]),
+                author=str(s_row["author"]),
+                publication_year=int(s_row["publication_year"]) if s_row["publication_year"] is not None else None,
+                source_type=str(s_row["source_type"]),
+                genre=str(s_row["genre"]),
+                url=str(s_row["url"]),
+                rights=str(s_row["rights"]),
+                edition=str(s_row["edition"]),
+                locator=str(s_row["locator"]),
             )
         )
 
-    computed_corpus_sha = _sha256_text("\n".join(manifest_lines))
-    if computed_corpus_sha != expected_corpus_sha:
+    doc_rows = conn.execute(
+        """
+        SELECT
+            document_id, source_id, work_title, document_title, author,
+            composed_year, publication_year, source_type, rights, url,
+            edition, locator, superseded_by, sha256, char_length,
+            paragraph_count, text
+        FROM documents
+        ORDER BY document_id ASC
+        """
+    ).fetchall()
+
+    para_rows = conn.execute(
+        """
+        SELECT
+            paragraph_id, document_id, paragraph_number, locator,
+            char_start, char_end, text
+        FROM paragraphs
+        ORDER BY document_id ASC, paragraph_number ASC
+        """
+    ).fetchall()
+
+    paragraphs_by_doc: Dict[str, List[sqlite3.Row]] = {}
+    for p_row in para_rows:
+        p_doc_id = str(p_row["document_id"])
+        paragraphs_by_doc.setdefault(p_doc_id, []).append(p_row)
+
+    known_doc_ids = {str(row["document_id"]) for row in doc_rows}
+    orphan_doc_ids = set(paragraphs_by_doc.keys()) - known_doc_ids
+    if orphan_doc_ids:
         raise SovereignIntegrityError(
-            f"Corpus SHA-256 mismatch (expected {expected_corpus_sha}, got {computed_corpus_sha})"
+            f"Orphan paragraph rows found for unknown document(s): {', '.join(sorted(orphan_doc_ids))}"
+        )
+
+    document_entries: List[Dict[str, Any]] = []
+    total_verified_paragraphs = 0
+
+    for row in doc_rows:
+        doc_id = str(row["document_id"])
+        src_id = str(row["source_id"])
+        if src_id not in known_sources:
+            raise SovereignIntegrityError(f"Document '{doc_id}' references missing source '{src_id}'")
+
+        doc_text = str(row["text"])
+        expected_doc_sha = str(row["sha256"])
+        actual_doc_sha = _sha256_text(doc_text)
+        if actual_doc_sha != expected_doc_sha:
+            raise SovereignIntegrityError(
+                f"Document '{doc_id}' failed SHA-256 integrity check "
+                f"(expected {expected_doc_sha}, got {actual_doc_sha})"
+            )
+
+        if int(row["char_length"]) != len(doc_text):
+            raise SovereignIntegrityError(
+                f"Document '{doc_id}' char_length mismatch "
+                f"(stored {row['char_length']}, actual {len(doc_text)})"
+            )
+
+        doc_locator = str(row["locator"])
+        doc_paras = paragraphs_by_doc.get(doc_id, [])
+        if not doc_paras:
+            raise SovereignIntegrityError(f"Document '{doc_id}' has zero paragraphs in paragraph table")
+
+        stored_para_count = int(row["paragraph_count"])
+        if len(doc_paras) != stored_para_count:
+            raise SovereignIntegrityError(
+                f"Document '{doc_id}' paragraph_count mismatch "
+                f"(stored {stored_para_count}, actual {len(doc_paras)})"
+            )
+
+        prev_end = 0
+        canonical_paras: List[Dict[str, Any]] = []
+        for expected_num, p_row in enumerate(doc_paras, start=1):
+            p_num = int(p_row["paragraph_number"])
+            if p_num != expected_num:
+                raise SovereignIntegrityError(
+                    f"Document '{doc_id}' has non-contiguous paragraph_number {p_num} (expected {expected_num})"
+                )
+
+            expected_pid = f"{doc_id}:p{expected_num}"
+            if str(p_row["paragraph_id"]) != expected_pid:
+                raise SovereignIntegrityError(
+                    f"Document '{doc_id}' has invalid paragraph_id '{p_row['paragraph_id']}' "
+                    f"(expected '{expected_pid}')"
+                )
+
+            expected_plocator = f"{doc_locator} ¶{expected_num}".strip() if doc_locator else f"¶{expected_num}"
+            p_locator = str(p_row["locator"])
+            if p_locator != expected_plocator:
+                raise SovereignIntegrityError(
+                    f"Paragraph '{expected_pid}' locator mismatch "
+                    f"(stored '{p_locator}', expected '{expected_plocator}')"
+                )
+
+            c_start = int(p_row["char_start"])
+            c_end = int(p_row["char_end"])
+            if c_start < 0 or c_end <= c_start or c_end > len(doc_text):
+                raise SovereignIntegrityError(
+                    f"Paragraph '{expected_pid}' has invalid span [{c_start}:{c_end}) for length {len(doc_text)}"
+                )
+            if expected_num == 1:
+                if doc_text[:c_start] and not doc_text[:c_start].isspace():
+                    raise SovereignIntegrityError(
+                        f"Document '{doc_id}' has unindexed leading text before paragraph 1"
+                    )
+            else:
+                if c_start <= prev_end:
+                    raise SovereignIntegrityError(
+                        f"Paragraph '{expected_pid}' overlaps or touches preceding paragraph "
+                        f"({prev_end} vs {c_start})"
+                    )
+                gap = doc_text[prev_end:c_start]
+                if not gap.isspace():
+                    raise SovereignIntegrityError(
+                        f"Document '{doc_id}' has unindexed text between paragraphs {expected_num - 1} and {expected_num}"
+                    )
+
+            p_text = str(p_row["text"])
+            if doc_text[c_start:c_end] != p_text:
+                raise SovereignIntegrityError(
+                    f"Paragraph '{expected_pid}' does not match verified document slice at [{c_start}:{c_end})"
+                )
+
+            prev_end = c_end
+            total_verified_paragraphs += 1
+            canonical_paras.append(
+                {
+                    "paragraph_number": p_num,
+                    "locator": p_locator,
+                    "char_start": c_start,
+                    "char_end": c_end,
+                }
+            )
+
+        if doc_text[prev_end:] and not doc_text[prev_end:].isspace():
+            raise SovereignIntegrityError(
+                f"Document '{doc_id}' has unindexed trailing text after final paragraph"
+            )
+
+        document_entries.append(
+            _canonical_document_entry(
+                document_id=doc_id,
+                source_id=src_id,
+                work_title=str(row["work_title"]),
+                document_title=str(row["document_title"]),
+                author=str(row["author"]),
+                composed_year=int(row["composed_year"]) if row["composed_year"] is not None else None,
+                publication_year=int(row["publication_year"]) if row["publication_year"] is not None else None,
+                source_type=str(row["source_type"]),
+                rights=str(row["rights"]),
+                url=str(row["url"]),
+                edition=str(row["edition"]),
+                locator=doc_locator,
+                superseded_by=str(row["superseded_by"]),
+                sha256=expected_doc_sha,
+                paragraphs=canonical_paras,
+            )
+        )
+
+    if "document_count" in meta and int(meta["document_count"]) != len(doc_rows):
+        raise SovereignIntegrityError(
+            f"Meta document_count ({meta['document_count']}) mismatches documents table ({len(doc_rows)})"
+        )
+    if "paragraph_count" in meta and int(meta["paragraph_count"]) != total_verified_paragraphs:
+        raise SovereignIntegrityError(
+            f"Meta paragraph_count ({meta['paragraph_count']}) mismatches paragraphs table ({total_verified_paragraphs})"
+        )
+
+    computed_corpus_sha = _compute_corpus_sha256(source_entries, document_entries)
+    if computed_corpus_sha != stored_corpus_sha:
+        raise SovereignIntegrityError(
+            f"Corpus SHA-256 mismatch (expected {stored_corpus_sha}, got {computed_corpus_sha})"
+        )
+    if expected_corpus_sha256 is not None and computed_corpus_sha != expected_corpus_sha256.strip().lower():
+        raise SovereignIntegrityError(
+            f"Corpus SHA-256 mismatch against trusted expected digest "
+            f"(expected {expected_corpus_sha256.strip().lower()}, got {computed_corpus_sha})"
         )
 
     return {
         "subject_id": meta.get("subject_id", ""),
         "document_count": len(doc_rows),
+        "paragraph_count": total_verified_paragraphs,
         "corpus_sha256": computed_corpus_sha,
     }
 
 
-def verify_index_integrity(index_path: Path | str) -> Dict[str, Any]:
-    """Verify every document's SHA-256 digest and overall corpus digest in read-only mode."""
-    conn = _connect_readonly(index_path)
-    try:
-        return _verify_corpus_and_documents(conn)
-    finally:
-        conn.close()
+def verify_index_integrity(
+    index_path: Path | str,
+    *,
+    expected_corpus_sha256: str | None = None,
+    manifest_path: Path | str | None = None,
+) -> Dict[str, Any]:
+    """Verify every source, document, paragraph partition, and corpus digest inside one read transaction."""
+    resolved_expected = _resolve_external_trust_expectations(
+        index_path=index_path,
+        expected_corpus_sha256=expected_corpus_sha256,
+        manifest_path=manifest_path,
+    )
+    with _readonly_snapshot_transaction(index_path) as conn:
+        return _verify_corpus_and_documents(
+            conn,
+            expected_corpus_sha256=resolved_expected,
+        )
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
@@ -428,7 +810,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             author,
             content='paragraphs',
             content_rowid='paragraph_pk',
-            tokenize='unicode61'
+            tokenize='unicode61 remove_diacritics 2'
         );
         """
     )
@@ -464,11 +846,29 @@ def build_sovereign_index(
 
     sorted_sources = [pack.sources[source_id] for source_id in sorted(pack.sources)]
     sorted_documents = sorted(pack.documents, key=lambda doc: doc.document_id)
-    known_doc_ids = {doc.document_id for doc in sorted_documents}
+
+    source_hash_entries: List[Dict[str, Any]] = []
+    for source in sorted_sources:
+        source_edition = str(source.extra.get("edition") or "").strip()
+        source_locator = str(source.extra.get("locator") or "").strip()
+        source_hash_entries.append(
+            _canonical_source_entry(
+                source_id=source.id,
+                title=source.title,
+                author=source.author,
+                publication_year=source.publication_year,
+                source_type=source.source_type,
+                genre=source.genre,
+                url=source.url,
+                rights=source.rights,
+                edition=source_edition,
+                locator=source_locator,
+            )
+        )
 
     rights_inventory: Dict[str, int] = {}
     prepared_docs: List[Tuple[Any, Any, str, str, str, str, str, List[ParagraphSpan]]] = []
-    corpus_hash_entries: List[str] = []
+    document_hash_entries: List[Dict[str, Any]] = []
 
     for document in sorted_documents:
         source = pack.sources[document.source_id]
@@ -492,9 +892,6 @@ def build_sovereign_index(
         ).strip()
         if superseded_by and superseded_by == document.document_id:
             raise ValueError(f"Document '{document.document_id}' cannot supersede itself")
-        if superseded_by and superseded_by not in known_doc_ids and superseded_by not in pack.sources:
-            # Allow external/future resolution identifiers, or valid internal IDs; reject whitespace-only strings.
-            pass
 
         doc_sha256 = _sha256_text(document.text)
         paragraphs = split_paragraphs(document.document_id, document.text, base_locator=locator)
@@ -505,23 +902,35 @@ def build_sovereign_index(
         prepared_docs.append(
             (document, source, rights, edition, locator, superseded_by, doc_sha256, paragraphs)
         )
-        corpus_hash_entries.append(
-            json.dumps(
-                {
-                    "document_id": document.document_id,
-                    "source_id": document.source_id,
-                    "source_type": document.source_type,
-                    "rights": rights,
-                    "edition": edition,
-                    "superseded_by": superseded_by,
-                    "sha256": doc_sha256,
-                },
-                sort_keys=True,
-                ensure_ascii=False,
+        document_hash_entries.append(
+            _canonical_document_entry(
+                document_id=document.document_id,
+                source_id=document.source_id,
+                work_title=document.work_title,
+                document_title=document.document_title,
+                author=document.author,
+                composed_year=document.composed_year,
+                publication_year=source.publication_year,
+                source_type=document.source_type,
+                rights=rights,
+                url=source.url,
+                edition=edition,
+                locator=locator,
+                superseded_by=superseded_by,
+                sha256=doc_sha256,
+                paragraphs=[
+                    {
+                        "paragraph_number": span.paragraph_number,
+                        "locator": span.locator,
+                        "char_start": span.char_start,
+                        "char_end": span.char_end,
+                    }
+                    for span in paragraphs
+                ],
             )
         )
 
-    corpus_sha256 = _sha256_text("\n".join(corpus_hash_entries))
+    corpus_sha256 = _compute_corpus_sha256(source_hash_entries, document_hash_entries)
     total_paragraphs = sum(len(item[7]) for item in prepared_docs)
 
     sovereign_dir.mkdir(parents=True, exist_ok=True)
@@ -658,8 +1067,11 @@ def build_sovereign_index(
         finally:
             conn.close()
 
+        with tmp_db_path.open("rb") as db_handle:
+            os.fsync(db_handle.fileno())
+
         if target_db_path.exists():
-            shutil.copy2(target_db_path, previous_db_path)
+            _atomic_copy_file(target_db_path, previous_db_path)
         os.replace(tmp_db_path, target_db_path)
     finally:
         if tmp_db_path.exists():
@@ -679,23 +1091,10 @@ def build_sovereign_index(
         "rights_inventory": dict(sorted(rights_inventory.items())),
         "previous_snapshot_retained": previous_db_path.exists(),
     }
-
-    tmp_manifest_fd, tmp_manifest_raw = tempfile.mkstemp(
-        dir=str(sovereign_dir),
-        prefix=".manifest.",
-        suffix=".json.tmp",
+    _atomic_write_text(
+        manifest_path,
+        json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n",
     )
-    os.close(tmp_manifest_fd)
-    tmp_manifest_path = Path(tmp_manifest_raw)
-    try:
-        tmp_manifest_path.write_text(
-            json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp_manifest_path, manifest_path)
-    finally:
-        if tmp_manifest_path.exists():
-            tmp_manifest_path.unlink()
 
     return SovereignBuildResult(
         subject_id=pack.profile.id,
@@ -711,19 +1110,54 @@ def build_sovereign_index(
     )
 
 
+def _fold_diacritics(text: str) -> str:
+    """Fold Unicode diacritics (NFKD without combining marks) and lowercase for accent-insensitive token comparison."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _extract_folded_word_tokens(text: str) -> Set[str]:
+    folded = _fold_diacritics(text)
+    return {
+        tok.strip("_")
+        for tok in re.findall(r"[\w]+", folded, flags=re.UNICODE)
+        if tok.strip("_")
+    }
+
+
 def _stem_prefix(token: str) -> str | None:
     """Derive a conservative prefix root so inflections ('adopted'/'accessibility') match cleanly."""
     if len(token) < 5 or not token.isalpha():
         return None
-    for suffix in ("ibility", "ability", "ations", "ation", "ments", "ment", "ingly", "edly", "ness", "ings", "ing", "ities", "ity", "ions", "ion", "ed", "es", "s"):
+    for suffix in (
+        "ibility",
+        "ability",
+        "ations",
+        "ation",
+        "ments",
+        "ment",
+        "ingly",
+        "edly",
+        "ness",
+        "ings",
+        "ing",
+        "ities",
+        "ity",
+        "ions",
+        "ion",
+        "ed",
+        "es",
+        "s",
+    ):
         if token.endswith(suffix) and len(token) - len(suffix) >= 4:
             return token[: -len(suffix)]
     return None
 
 
 def tokenize_search_query(query: str) -> List[str]:
-    """Extract safe alphanumeric/Unicode word tokens from arbitrary natural-language input."""
-    raw_tokens = [tok.strip("_").lower() for tok in re.findall(r"[\w]+", query, flags=re.UNICODE)]
+    """Extract safe, diacritic-folded alphanumeric/Unicode word tokens from arbitrary natural-language input."""
+    folded_query = _fold_diacritics(query)
+    raw_tokens = [tok.strip("_") for tok in re.findall(r"[\w]+", folded_query, flags=re.UNICODE)]
     cleaned = [tok for tok in raw_tokens if tok]
     if not cleaned:
         return []
@@ -743,7 +1177,7 @@ def tokenize_search_query(query: str) -> List[str]:
 def _build_fts5_or_expression(tokens: Sequence[str]) -> str:
     clauses: List[str] = []
     for token in tokens:
-        safe = re.sub(r"[^\w]", "", token, flags=re.UNICODE)
+        safe = re.sub(r"[^\w]", "", _fold_diacritics(token), flags=re.UNICODE)
         if not safe:
             continue
         stem = _stem_prefix(safe)
@@ -756,13 +1190,21 @@ def _build_fts5_or_expression(tokens: Sequence[str]) -> str:
     return " OR ".join(clauses)
 
 
-def _token_matches_haystack(token: str, lowered_haystack: str) -> bool:
-    if token in lowered_haystack:
-        return True
-    stem = _stem_prefix(token)
-    if stem and stem in lowered_haystack:
-        return True
-    return False
+def _score_token_against_words(query_token: str, haystack_words: Set[str]) -> Tuple[int, int]:
+    """Return (exact_whole_word_hit, prefix_word_hit) without matching mid-word substrings."""
+    folded_token = _fold_diacritics(query_token)
+    if not folded_token:
+        return (0, 0)
+    if folded_token in haystack_words:
+        return (1, 1)
+
+    stem = _stem_prefix(folded_token)
+    for word in haystack_words:
+        if stem is not None and word.startswith(stem):
+            return (0, 1)
+        if len(folded_token) >= 4 and folded_token.isalpha() and word.startswith(folded_token):
+            return (0, 1)
+    return (0, 0)
 
 
 def search_sovereign_index(
@@ -774,8 +1216,10 @@ def search_sovereign_index(
     include_superseded: bool = False,
     prefer_primary: bool = True,
     verify_integrity: bool = True,
+    expected_corpus_sha256: str | None = None,
+    manifest_path: Path | str | None = None,
 ) -> List[SearchHit]:
-    """Run offline read-only FTS5 retrieval with safe natural-language tokenization."""
+    """Run offline read-only FTS5 retrieval inside a single consistent snapshot transaction."""
     if top_k <= 0:
         raise ValueError("top_k must be positive")
     if source_type is not None and source_type not in VALID_SOURCE_TYPES:
@@ -783,18 +1227,27 @@ def search_sovereign_index(
             f"Invalid source_type '{source_type}'. Expected one of: {', '.join(sorted(VALID_SOURCE_TYPES))}"
         )
 
+    resolved_expected = _resolve_external_trust_expectations(
+        index_path=index_path,
+        expected_corpus_sha256=expected_corpus_sha256,
+        manifest_path=manifest_path,
+    )
+    should_verify = verify_integrity or (resolved_expected is not None)
+
     tokens = tokenize_search_query(query)
     if not tokens:
+        if should_verify:
+            with _readonly_snapshot_transaction(index_path) as conn:
+                _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
         return []
 
     fts_expression = _build_fts5_or_expression(tokens)
     if not fts_expression:
         return []
 
-    conn = _connect_readonly(index_path)
-    try:
-        if verify_integrity:
-            _verify_corpus_and_documents(conn)
+    with _readonly_snapshot_transaction(index_path) as conn:
+        if should_verify:
+            _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
 
         where_clauses = ["paragraphs_fts MATCH ?"]
         params: List[Any] = [fts_expression]
@@ -840,13 +1293,13 @@ def search_sovereign_index(
         """
         rows = conn.execute(sql, params).fetchall()
 
-        scored_hits: List[Tuple[Tuple[int, int, float, str, int], SearchHit]] = []
+        scored_hits: List[Tuple[Tuple[int, int, int, float, str, int], SearchHit]] = []
         for row in rows:
             char_start = int(row["char_start"])
             char_end = int(row["char_end"])
             para_text = str(row["text"])
             doc_text = str(row["doc_text"])
-            if verify_integrity and doc_text[char_start:char_end] != para_text:
+            if should_verify and doc_text[char_start:char_end] != para_text:
                 raise SovereignIntegrityError(
                     f"Paragraph '{row['paragraph_id']}' does not match verified document slice "
                     f"at [{char_start}:{char_end})"
@@ -854,43 +1307,55 @@ def search_sovereign_index(
 
             raw_bm25 = float(row["raw_bm25"])
             relevance = -raw_bm25
-            searchable_blob = " ".join(
-                [
-                    str(row["text"]),
-                    str(row["work_title"]),
-                    str(row["document_title"]),
-                    str(row["author"]),
-                ]
-            ).lower()
-            matched_tokens = sum(1 for tok in tokens if _token_matches_haystack(tok, searchable_blob))
+            haystack_words = _extract_folded_word_tokens(
+                " ".join(
+                    [
+                        para_text,
+                        str(row["work_title"]),
+                        str(row["document_title"]),
+                        str(row["author"]),
+                    ]
+                )
+            )
+            exact_matches = 0
+            prefix_matches = 0
+            for tok in tokens:
+                exact_hit, prefix_hit = _score_token_against_words(tok, haystack_words)
+                exact_matches += exact_hit
+                prefix_matches += prefix_hit
+
             primary_priority = 1 if (prefer_primary and str(row["source_type"]) == "primary") else 0
-            combined_score = round(relevance + (matched_tokens * 2.0) + (0.35 * primary_priority), 6)
+            combined_score = round(
+                relevance + (exact_matches * 2.0) + ((prefix_matches - exact_matches) * 1.25) + (0.35 * primary_priority),
+                6,
+            )
 
             para_num = int(row["paragraph_number"])
             hit = SearchHit(
                 paragraph_id=str(row["paragraph_id"]),
                 document_id=str(row["document_id"]),
+                source_type=str(row["source_type"]),
                 source_id=str(row["source_id"]),
                 work_title=str(row["work_title"]),
                 document_title=str(row["document_title"]),
                 author=str(row["author"]),
-                source_type=str(row["source_type"]),
                 publication_year=int(row["publication_year"]) if row["publication_year"] is not None else None,
                 composed_year=int(row["composed_year"]) if row["composed_year"] is not None else None,
                 edition=str(row["edition"]),
                 locator=str(row["paragraph_locator"]),
                 paragraph_number=para_num,
                 paragraph_label=f"¶{para_num}",
-                char_start=int(row["char_start"]),
-                char_end=int(row["char_end"]),
+                char_start=char_start,
+                char_end=char_end,
                 rights=str(row["rights"]),
                 url=str(row["url"]),
                 superseded_by=str(row["superseded_by"]),
                 score=combined_score,
-                text=str(row["text"]),
+                text=para_text,
             )
             sort_key = (
-                -matched_tokens,
+                -prefix_matches,
+                -exact_matches,
                 -primary_priority,
                 raw_bm25,
                 hit.document_id,
@@ -900,8 +1365,24 @@ def search_sovereign_index(
 
         scored_hits.sort(key=lambda item: item[0])
         return [item[1] for item in scored_hits[:top_k]]
-    finally:
-        conn.close()
+
+
+def _is_combining_mark(ch: str) -> bool:
+    return unicodedata.category(ch).startswith("M")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_" or _is_combining_mark(ch)
+
+
+def _is_effective_word_pos(text: str, idx: int) -> bool:
+    """Treat letters/digits/combining marks AND word-internal contraction apostrophes as inside a word."""
+    ch = text[idx]
+    if _is_word_char(ch):
+        return True
+    if ch == "'" and 0 < idx < len(text) - 1:
+        return _is_word_char(text[idx - 1]) and _is_word_char(text[idx + 1])
+    return False
 
 
 def _normalize_with_offsets(raw: str) -> Tuple[str, List[int], List[int]]:
@@ -975,6 +1456,7 @@ def _find_contiguous_spans(doc_text: str, needle_norm: str) -> List[Tuple[int, i
 
     matches: List[Tuple[int, int]] = []
     needle_len = len(needle_norm)
+    hay_len = len(hay_norm)
     start_at = 0
     while True:
         pos = hay_norm.find(needle_norm, start_at)
@@ -982,8 +1464,15 @@ def _find_contiguous_spans(doc_text: str, needle_norm: str) -> List[Tuple[int, i
             break
         end_pos = pos + needle_len
 
-        starts_mid_word = pos > 0 and hay_norm[pos].isalnum() and hay_norm[pos - 1].isalnum()
-        ends_mid_word = end_pos < len(hay_norm) and hay_norm[end_pos - 1].isalnum() and hay_norm[end_pos].isalnum()
+        starts_mid_word = pos > 0 and (
+            _is_combining_mark(hay_norm[pos])
+            or (_is_effective_word_pos(hay_norm, pos) and _is_effective_word_pos(hay_norm, pos - 1))
+        )
+        ends_mid_word = end_pos < hay_len and (
+            _is_combining_mark(hay_norm[end_pos])
+            or (_is_effective_word_pos(hay_norm, end_pos - 1) and _is_effective_word_pos(hay_norm, end_pos))
+        )
+
         if not starts_mid_word and not ends_mid_word:
             orig_start = hay_starts[pos]
             orig_end = hay_ends[end_pos - 1]
@@ -1017,20 +1506,25 @@ def _resolve_paragraph_bounds(
         """,
         (document_id,),
     ).fetchall()
+    if not para_rows:
+        raise SovereignIntegrityError(f"Document '{document_id}' has no verified paragraph rows")
 
-    start_para = 1
-    end_para = 1
-    found_start = False
+    start_para: int | None = None
+    end_para: int | None = None
     for row in para_rows:
         p_num = int(row["paragraph_number"])
         p_start = int(row["char_start"])
         p_end = int(row["char_end"])
-        if not found_start and p_end > char_start:
+        if start_para is None and p_end > char_start:
             start_para = p_num
             end_para = p_num
-            found_start = True
-        if found_start and p_start < char_end:
+        if start_para is not None and p_start < char_end:
             end_para = p_num
+
+    if start_para is None or end_para is None:
+        raise SovereignIntegrityError(
+            f"Span [{char_start}:{char_end}) in document '{document_id}' did not map to a verified paragraph"
+        )
 
     locator = f"¶{start_para}" if start_para == end_para else f"¶{start_para}-¶{end_para}"
     return start_para, end_para, locator
@@ -1044,10 +1538,20 @@ def verify_quotation(
     source_id: str | None = None,
     allow_superseded: bool = False,
     require_unique: bool = False,
+    expected_corpus_sha256: str | None = None,
+    manifest_path: Path | str | None = None,
 ) -> QuoteVerificationResult:
-    """Verify that a quotation resolves to a contiguous verbatim span inside an untampered snapshot."""
+    """Verify that a quotation resolves to a contiguous verbatim span inside a single verified snapshot transaction."""
+    resolved_expected = _resolve_external_trust_expectations(
+        index_path=index_path,
+        expected_corpus_sha256=expected_corpus_sha256,
+        manifest_path=manifest_path,
+    )
+
     needle_norm, _, _ = _normalize_with_offsets(quote_text)
     if not needle_norm:
+        with _readonly_snapshot_transaction(index_path) as conn:
+            _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
         return QuoteVerificationResult(
             verified=False,
             reason="quote_empty",
@@ -1056,9 +1560,8 @@ def verify_quotation(
 
     has_splice_ellipsis = bool(ELLIPSIS_SPLICE_PATTERN.search(quote_text))
 
-    conn = _connect_readonly(index_path)
-    try:
-        _verify_corpus_and_documents(conn)
+    with _readonly_snapshot_transaction(index_path) as conn:
+        _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
 
         if source_id is not None:
             src_exists = conn.execute(
@@ -1197,8 +1700,6 @@ def verify_quotation(
             document_id=document_id,
             source_id=source_id,
         )
-    finally:
-        conn.close()
 
 
 def init_community_subject(

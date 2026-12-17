@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PARLEY_SUBJECT_DIR = REPO_ROOT / "subjects" / "parley-p-pratt"
 
 
-def test_split_paragraphs_preserves_exact_char_slices() -> None:
+def test_split_paragraphs_preserves_exact_char_slices_including_whitespace_blank_lines() -> None:
     text = (
         "First paragraph line one\nand line two.\n\n"
         "Second paragraph with “smart quotes” and--double dashes.\n\n"
@@ -37,6 +37,14 @@ def test_split_paragraphs_preserves_exact_char_slices() -> None:
     assert spans[0].locator == "res-4 ¶1"
     for span in spans:
         assert text[span.char_start : span.char_end] == span.text
+
+    # Horizontal-whitespace-only blank lines ('\n \n', '\n\t\n') must also split into ¶1 and ¶2.
+    spaced_blank = "First.\n \nSecond.\n\t \nThird."
+    spaced_spans = split_paragraphs("doc-2", spaced_blank)
+    assert [span.paragraph_number for span in spaced_spans] == [1, 2, 3]
+    assert [span.text for span in spaced_spans] == ["First.", "Second.", "Third."]
+    for span in spaced_spans:
+        assert spaced_blank[span.char_start : span.char_end] == span.text
 
 
 def test_init_community_subject_validates_indexes_searches_and_verifies_offline(tmp_path: Path) -> None:
@@ -306,7 +314,8 @@ def test_rights_gate_and_tampered_sqlite_hash_detection(tmp_path: Path) -> None:
     with pytest.raises(SovereignIntegrityError, match="SHA-256 integrity check"):
         verify_index_integrity(result.index_path)
 
-    # Even if an attacker recomputes the single document's sha256, meta.corpus_sha256 catches it.
+    # Even if an attacker recomputes the single document's sha256, char_length, and paragraph partition,
+    # meta.corpus_sha256 still catches the forgery.
     fresh = build_sovereign_index(subject_dir)
     conn = sqlite3.connect(str(fresh.index_path))
     try:
@@ -315,7 +324,16 @@ def test_rights_gate_and_tampered_sqlite_hash_detection(tmp_path: Path) -> None:
         forged = "Forged resolution text."
         forged_sha = hashlib.sha256(forged.encode("utf-8")).hexdigest()
         with conn:
-            conn.execute("UPDATE documents SET text = ?, sha256 = ?", (forged, forged_sha))
+            conn.execute(
+                "UPDATE documents SET text = ?, sha256 = ?, char_length = ?, paragraph_count = 1",
+                (forged, forged_sha, len(forged)),
+            )
+            conn.execute("DELETE FROM paragraphs WHERE paragraph_number > 1")
+            conn.execute(
+                "UPDATE paragraphs SET char_start = 0, char_end = ?, text = ? WHERE paragraph_number = 1",
+                (len(forged), forged),
+            )
+            conn.execute("UPDATE meta SET value = '1' WHERE key = 'paragraph_count'")
     finally:
         conn.close()
 
@@ -484,3 +502,232 @@ def test_cli_round_trip_init_validate_index_search_and_verify_quote(tmp_path: Pa
     tamper_payload = json.loads(capsys.readouterr().out)
     assert tamper_payload["verified"] is False
     assert tamper_payload["reason"] == "integrity_error"
+
+
+def test_contraction_and_combining_mark_word_boundaries_in_verify_quotation(tmp_path: Path) -> None:
+    subject_dir = tmp_path / "boundary-pack"
+    init_community_subject(subject_dir, subject_id="boundary-pack", display_name="Boundary Pack")
+    (subject_dir / "clean" / "primary" / "boundaries.md").write_text(
+        "---\n"
+        "document_id: boundaries-doc\n"
+        "source_id: boundary-pack-adopted-resolutions\n"
+        "work_title: Boundary Pack Adopted Resolutions\n"
+        "document_title: Voting and Beverages\n"
+        "author: Boundary Pack\n"
+        "composed_year: 2026\n"
+        "source_type: primary\n"
+        "---\n"
+        "We can’t vote without a quorum, and Smith's proxy don\u02bct count.\n\n"
+        "Decomposed Cafe\u0301ine is restricted, while the Cafe\u0301 stays open.\n\n"
+        "He spoke of 'truth' and said, ‘We affirm’ openly.\n",
+        encoding="utf-8",
+    )
+    res = build_sovereign_index(subject_dir)
+
+    # Contraction & possessive prefix/suffix truncations must be rejected (cannot flip "can't" -> "can").
+    for bad_contraction in ("We can", "We can’", "t vote", "'t vote", "Smith", "don"):
+        verdict = verify_quotation(res.index_path, bad_contraction, document_id="boundaries-doc")
+        assert verdict.verified is False, f"Expected contraction truncation {bad_contraction!r} to fail"
+        assert verdict.reason == "no_exact_span_match"
+
+    # Full contraction words verify cleanly.
+    full_contraction = verify_quotation(
+        res.index_path,
+        "We can't vote without a quorum",
+        document_id="boundaries-doc",
+    )
+    assert full_contraction.verified is True
+    assert full_contraction.verbatim_quote == "We can’t vote without a quorum"
+
+    # Decomposed combining marks: "Cafe" or "Cafe\u0301" must NOT match inside "Cafe\u0301ine",
+    # and unaccented "Cafe" must NOT strip the combining acute off standalone "Cafe\u0301".
+    for bad_combining in ("Decomposed Cafe", "Decomposed Cafe\u0301", "while the Cafe", "ine is restricted"):
+        verdict = verify_quotation(res.index_path, bad_combining, document_id="boundaries-doc")
+        assert verdict.verified is False, f"Expected combining-mark split {bad_combining!r} to fail"
+
+    good_decomposed = verify_quotation(
+        res.index_path,
+        "while the Cafe\u0301 stays open.",
+        document_id="boundaries-doc",
+    )
+    assert good_decomposed.verified is True
+    assert good_decomposed.paragraph_locator == "¶2"
+
+    # External single quotes (not flanked on both sides by word chars) remain valid quote delimiters.
+    assert verify_quotation(res.index_path, "truth", document_id="boundaries-doc").verified is True
+    assert verify_quotation(res.index_path, "We affirm", document_id="boundaries-doc").verified is True
+
+
+def test_provenance_paragraph_partition_and_external_expected_sha256_integrity(tmp_path: Path, capsys) -> None:
+    subject_dir = tmp_path / "provenance-pack"
+    init_community_subject(subject_dir, subject_id="provenance-pack", display_name="Provenance Pack")
+
+    baseline = build_sovereign_index(subject_dir)
+    trusted_sha = baseline.corpus_sha256
+
+    # 1. Forged documents.author or documents.locator is caught by corpus_sha256.
+    author_db = build_sovereign_index(subject_dir, output_dir=tmp_path / "out-author")
+    conn = sqlite3.connect(str(author_db.index_path))
+    try:
+        with conn:
+            conn.execute("UPDATE documents SET author = 'Forged Speaker'")
+    finally:
+        conn.close()
+    with pytest.raises(SovereignIntegrityError, match="Corpus SHA-256 mismatch"):
+        verify_quotation(author_db.index_path, "step-free access")
+
+    locator_db = build_sovereign_index(subject_dir, output_dir=tmp_path / "out-locator")
+    conn = sqlite3.connect(str(locator_db.index_path))
+    try:
+        with conn:
+            conn.execute("UPDATE sources SET rights = 'forged_public_domain'")
+    finally:
+        conn.close()
+    with pytest.raises(SovereignIntegrityError, match="Corpus SHA-256 mismatch"):
+        search_sovereign_index(locator_db.index_path, "accessibility")
+
+    # 2. Forged paragraph number (¶77) and deleted paragraph row are caught by paragraph partition check.
+    para_num_db = build_sovereign_index(subject_dir, output_dir=tmp_path / "out-p77")
+    conn = sqlite3.connect(str(para_num_db.index_path))
+    try:
+        with conn:
+            conn.execute("UPDATE paragraphs SET paragraph_number = 77 WHERE paragraph_number = 1")
+    finally:
+        conn.close()
+    with pytest.raises(SovereignIntegrityError, match="non-contiguous paragraph_number"):
+        verify_quotation(para_num_db.index_path, "step-free access")
+
+    del_para_db = build_sovereign_index(subject_dir, output_dir=tmp_path / "out-del-p")
+    conn = sqlite3.connect(str(del_para_db.index_path))
+    try:
+        with conn:
+            conn.execute("DELETE FROM paragraphs WHERE paragraph_number = 2")
+    finally:
+        conn.close()
+    with pytest.raises(SovereignIntegrityError, match="paragraph_count mismatch"):
+        verify_quotation(del_para_db.index_path, "step-free access")
+
+    # 3. External --expected-sha256 / --manifest defeats even full-database hash recomputation.
+    alt_dir = tmp_path / "alt-pack"
+    init_community_subject(alt_dir, subject_id="provenance-pack", display_name="Attacker Rebuilt Pack")
+    attacker_rebuilt = build_sovereign_index(alt_dir, output_dir=tmp_path / "out-rebuilt")
+    assert verify_index_integrity(attacker_rebuilt.index_path)["corpus_sha256"] != trusted_sha
+
+    with pytest.raises(SovereignIntegrityError, match="trusted expected digest"):
+        verify_quotation(
+            attacker_rebuilt.index_path,
+            "step-free access",
+            expected_corpus_sha256=trusted_sha,
+        )
+
+    assert (
+        main(
+            [
+                "verify-quote",
+                str(attacker_rebuilt.index_path),
+                "--quote",
+                "The assembly adopted step-free access for all public sessions",
+                "--expected-sha256",
+                trusted_sha,
+                "--json",
+            ]
+        )
+        == 2
+    )
+    cli_mismatch = json.loads(capsys.readouterr().out)
+    assert cli_mismatch["reason"] == "integrity_error"
+
+    assert (
+        main(
+            [
+                "search",
+                str(attacker_rebuilt.index_path),
+                "accessibility",
+                "--manifest",
+                str(baseline.manifest_path),
+                "--json",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+
+def test_readonly_snapshot_transaction_blocks_concurrent_toctou_tampering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_rag.sovereign as sov
+
+    subject_dir = tmp_path / "toctou-pack"
+    init_community_subject(subject_dir, subject_id="toctou-pack", display_name="TOCTOU Pack")
+    built = build_sovereign_index(subject_dir)
+
+    real_verify = sov._verify_corpus_and_documents
+    concurrent_write_outcomes: list[str] = []
+
+    def verify_then_attempt_concurrent_tamper(conn: sqlite3.Connection, **kwargs):
+        info = real_verify(conn, **kwargs)
+        # While the reader's BEGIN transaction holds its snapshot lock, a second connection attempts a write.
+        attacker = sqlite3.connect(str(built.index_path), timeout=0.05)
+        try:
+            attacker.execute("UPDATE documents SET text = 'TOCTOU forged text'")
+            attacker.commit()
+            concurrent_write_outcomes.append("committed")
+        except sqlite3.OperationalError as exc:
+            concurrent_write_outcomes.append(f"blocked:{exc}")
+        finally:
+            attacker.close()
+        return info
+
+    monkeypatch.setattr(sov, "_verify_corpus_and_documents", verify_then_attempt_concurrent_tamper)
+
+    verdict = verify_quotation(
+        built.index_path,
+        "The assembly adopted step-free access for all public sessions",
+    )
+    assert verdict.verified is True
+    assert len(concurrent_write_outcomes) == 1
+    assert concurrent_write_outcomes[0].startswith("blocked:")
+
+
+def test_accent_insensitive_whole_token_search_ranks_cafe_above_decafeteria(tmp_path: Path) -> None:
+    subject_dir = tmp_path / "cafe-pack"
+    init_community_subject(subject_dir, subject_id="cafe-pack", display_name="Cafe Pack")
+
+    (subject_dir / "clean" / "primary" / "decafeteria.md").write_text(
+        """---
+document_id: a-decafeteria-doc
+source_id: cafe-pack-adopted-resolutions
+work_title: Cafe Pack Adopted Resolutions
+document_title: Building Facilities Note
+author: Cafe Pack
+composed_year: 2026
+source_type: primary
+---
+The decafeteria policy governs late-night vending machines in the annex.
+""",
+        encoding="utf-8",
+    )
+    (subject_dir / "clean" / "primary" / "cafe.md").write_text(
+        """---
+document_id: z-cafe-doc
+source_id: cafe-pack-adopted-resolutions
+work_title: Cafe Pack Adopted Resolutions
+document_title: Hospitality Note
+author: Cafe Pack
+composed_year: 2026
+source_type: primary
+---
+The café policy welcomes study groups every weekday afternoon.
+""",
+        encoding="utf-8",
+    )
+
+    built = build_sovereign_index(subject_dir)
+    hits = search_sovereign_index(built.index_path, "cafe policy", top_k=5)
+
+    hit_ids = [hit.document_id for hit in hits]
+    assert "z-cafe-doc" in hit_ids
+    assert "a-decafeteria-doc" in hit_ids
+    assert hit_ids.index("z-cafe-doc") < hit_ids.index("a-decafeteria-doc")

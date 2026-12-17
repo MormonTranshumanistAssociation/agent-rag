@@ -139,6 +139,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     search_parser.add_argument("--include-superseded", action="store_true")
+    search_parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Trusted external corpus_sha256 digest to enforce before querying",
+    )
+    search_parser.add_argument(
+        "--manifest",
+        dest="manifest_path",
+        type=Path,
+        default=None,
+        help="Trusted external sovereign/manifest.json path to verify SQLite and corpus SHA-256",
+    )
     search_parser.add_argument("--json", dest="as_json", action="store_true")
 
     verify_quote_parser = subparsers.add_parser(
@@ -150,6 +162,18 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_quote_parser.add_argument("--document-id", default=None)
     verify_quote_parser.add_argument("--source-id", default=None)
     verify_quote_parser.add_argument("--allow-superseded", action="store_true")
+    verify_quote_parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Trusted external corpus_sha256 digest to enforce before verifying",
+    )
+    verify_quote_parser.add_argument(
+        "--manifest",
+        dest="manifest_path",
+        type=Path,
+        default=None,
+        help="Trusted external sovereign/manifest.json path to verify SQLite and corpus SHA-256",
+    )
     verify_quote_parser.add_argument("--json", dest="as_json", action="store_true")
 
     return parser
@@ -281,6 +305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 top_k=args.top_k,
                 source_type=args.source_type,
                 include_superseded=args.include_superseded,
+                expected_corpus_sha256=args.expected_sha256,
+                manifest_path=args.manifest_path,
             )
         except SovereignIntegrityError as exc:
             if args.as_json:
@@ -331,6 +357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 document_id=args.document_id,
                 source_id=args.source_id,
                 allow_superseded=args.allow_superseded,
+                expected_corpus_sha256=args.expected_sha256,
+                manifest_path=args.manifest_path,
             )
         except SovereignIntegrityError as exc:
             if args.as_json:
