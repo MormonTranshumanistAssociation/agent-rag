@@ -14,3 +14,5 @@ build/
 subjects/*/exports/targets/elevenlabs/sync-state.json
 subjects/*/exports/targets/elevenlabs/widget.html
 subjects/*/exports/targets/elevenlabs/eval-results.json
+subjects/*/exports/sovereign/*.sqlite
+subjects/*/exports/sovereign/*.tmp
