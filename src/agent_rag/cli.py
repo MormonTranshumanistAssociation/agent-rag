@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 from typing import Sequence
@@ -12,8 +13,16 @@ from .elevenlabs import (
 )
 from .env import load_repo_env
 from .export_targets import DEFAULT_EXPORT_TARGETS, EXPORT_TARGETS
+from .models import VALID_SOURCE_TYPES
 from .ocr_filter import prepare_ocr_review_packet
 from .ocr_proofreader import proofread_ocr_review_packet
+from .sovereign import (
+    SovereignIntegrityError,
+    build_sovereign_index,
+    init_community_subject,
+    search_sovereign_index,
+    verify_quotation,
+)
 from .subject_pack import build_subject_pack, validate_subject_pack
 
 
@@ -88,6 +97,60 @@ def _build_parser() -> argparse.ArgumentParser:
     elevenlabs_eval_parser.add_argument("--output-dir", type=Path, default=None)
     elevenlabs_eval_parser.add_argument("--api-key", default=None)
     elevenlabs_eval_parser.add_argument("--agent-id", default=None)
+
+    init_subject_parser = subparsers.add_parser(
+        "init-subject",
+        help="Scaffold a ready-to-validate local community subject pack",
+    )
+    init_subject_parser.add_argument("subject_dir", type=Path)
+    init_subject_parser.add_argument("--id", dest="subject_id", required=True)
+    init_subject_parser.add_argument("--name", dest="display_name", required=True)
+    init_subject_parser.add_argument("--summary", default=None)
+    init_subject_parser.add_argument("--overwrite", action="store_true")
+
+    index_parser = subparsers.add_parser(
+        "index",
+        help="Build an offline, atomic SQLite FTS5 reference index for a subject pack",
+    )
+    index_parser.add_argument("subject_dir", type=Path)
+    index_parser.add_argument("--output-dir", type=Path, default=None)
+    index_parser.add_argument(
+        "--allowed-rights",
+        action="append",
+        default=None,
+        help="Restrict indexing to documents matching the allowed rights token(s)",
+    )
+    index_parser.add_argument(
+        "--require-locator",
+        action="store_true",
+        help="Require explicit locator metadata on every source or document",
+    )
+
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search a local SQLite FTS5 reference index in read-only mode",
+    )
+    search_parser.add_argument("index_path", type=Path)
+    search_parser.add_argument("query")
+    search_parser.add_argument("--top-k", type=int, default=5)
+    search_parser.add_argument(
+        "--source-type",
+        choices=sorted(VALID_SOURCE_TYPES),
+        default=None,
+    )
+    search_parser.add_argument("--include-superseded", action="store_true")
+    search_parser.add_argument("--json", dest="as_json", action="store_true")
+
+    verify_quote_parser = subparsers.add_parser(
+        "verify-quote",
+        help="Verify that a quotation resolves to an exact contiguous span in the hashed corpus",
+    )
+    verify_quote_parser.add_argument("index_path", type=Path)
+    verify_quote_parser.add_argument("--quote", required=True)
+    verify_quote_parser.add_argument("--document-id", default=None)
+    verify_quote_parser.add_argument("--source-id", default=None)
+    verify_quote_parser.add_argument("--allow-superseded", action="store_true")
+    verify_quote_parser.add_argument("--json", dest="as_json", action="store_true")
 
     return parser
 
@@ -184,6 +247,123 @@ def main(argv: Sequence[str] | None = None) -> int:
             joined = ", ".join(summaries) if summaries else "no criteria returned"
             print(f"- {result.scenario_id}: {joined}")
         return 0
+
+    if args.command == "init-subject":
+        destination = init_community_subject(
+            args.subject_dir,
+            subject_id=args.subject_id,
+            display_name=args.display_name,
+            summary=args.summary,
+            overwrite=args.overwrite,
+        )
+        print(f"Initialized subject pack {args.subject_id} -> {destination}")
+        return 0
+
+    if args.command == "index":
+        result = build_sovereign_index(
+            args.subject_dir,
+            output_dir=args.output_dir,
+            allowed_rights=args.allowed_rights,
+            require_locator=args.require_locator,
+        )
+        print(
+            f"Indexed subject pack {result.subject_id} -> {result.index_path} "
+            f"({result.document_count} documents, {result.paragraph_count} paragraphs, "
+            f"sha256={result.index_sha256[:12]})"
+        )
+        return 0
+
+    if args.command == "search":
+        try:
+            hits = search_sovereign_index(
+                args.index_path,
+                args.query,
+                top_k=args.top_k,
+                source_type=args.source_type,
+                include_superseded=args.include_superseded,
+            )
+        except SovereignIntegrityError as exc:
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {"query": args.query, "error": "integrity_error", "detail": str(exc)},
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"INTEGRITY ERROR: {exc}")
+            return 2
+
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "query": args.query,
+                        "count": len(hits),
+                        "results": [hit.to_dict() for hit in hits],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if not hits:
+            print(f"No matching passages found for: {args.query}")
+            return 0
+
+        print(f"Found {len(hits)} passage(s) for: {args.query}")
+        for rank, hit in enumerate(hits, start=1):
+            print(
+                f"[{rank}] {hit.work_title} — {hit.document_title} "
+                f"({hit.paragraph_label}, {hit.source_type}, rights={hit.rights}, "
+                f"chars={hit.char_start}..{hit.char_end})"
+            )
+            print(f"    {hit.text}")
+        return 0
+
+    if args.command == "verify-quote":
+        try:
+            verification = verify_quotation(
+                args.index_path,
+                args.quote,
+                document_id=args.document_id,
+                source_id=args.source_id,
+                allow_superseded=args.allow_superseded,
+            )
+        except SovereignIntegrityError as exc:
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "verified": False,
+                            "reason": "integrity_error",
+                            "requested_quote": args.quote,
+                            "detail": str(exc),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"INTEGRITY ERROR: {exc}")
+            return 2
+
+        if args.as_json:
+            print(json.dumps(verification.to_dict(), indent=2, ensure_ascii=False))
+            return 0 if verification.verified else 1
+
+        if verification.verified:
+            print(
+                f"VERIFIED [{verification.document_id} {verification.paragraph_locator} "
+                f"chars={verification.char_start}..{verification.char_end}]: "
+                f"{verification.verbatim_quote}"
+            )
+            return 0
+
+        print(f"REJECTED ({verification.reason}): {args.quote}")
+        return 1
 
     parser.error(f"Unknown command: {args.command}")
 

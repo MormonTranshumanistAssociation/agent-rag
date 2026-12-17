@@ -126,6 +126,34 @@ Outputs:
 - `targets/elevenlabs/` — document-oriented package for ElevenLabs native narration/RAG
 - `targets/bedrock/` — chunk-oriented package for Bedrock or similar cloud-native retrieval backends
 
+### Offline Sovereign Reference Desk (SQLite FTS5 + Exact Quote Verification)
+
+For self-hosted or disconnected communities requiring zero cloud accounts and zero GPU hardware, `agent-rag` includes an atomic SQLite FTS5 snapshot builder, read-only natural-language search, and an exact-span quotation verifier:
+
+```bash
+# Scaffold a blank, ready-to-validate community pack
+agent-rag init-subject subjects/sample-community \
+  --id sample-community \
+  --name "Sample Community Assembly"
+
+# Build an atomic SQLite FTS5 index under exports/sovereign/
+agent-rag index subjects/parley-p-pratt
+
+# Search offline in read-only mode (returns numbered ¶N paragraph locators)
+agent-rag search \
+  subjects/parley-p-pratt/exports/sovereign/parley-p-pratt.sqlite \
+  "What did Parley teach about truth?" \
+  --source-type primary
+
+# Verify that a candidate quote resolves to a contiguous verbatim span
+agent-rag verify-quote \
+  subjects/parley-p-pratt/exports/sovereign/parley-p-pratt.sqlite \
+  --quote "My father was a hard working man, and generally occupied in agricultural pursuits" \
+  --json
+```
+
+See [`docs/sovereign-reference-desk.md`](docs/sovereign-reference-desk.md) for architecture, rights gating, `superseded_by` handling, and SHA-256 tamper verification.
+
 ## Subject-pack model
 
 Each subject lives in `subjects/<slug>/`.
