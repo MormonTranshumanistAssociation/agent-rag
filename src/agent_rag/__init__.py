@@ -1,6 +1,7 @@
 """agent-rag: provenance-aware corpus tooling for historical RAG projects."""
 
 from .sovereign import (
+    IntegrityError,
     SovereignIntegrityError,
     build_sovereign_index,
     init_community_subject,
@@ -11,6 +12,7 @@ from .sovereign import (
 from .subject_pack import build_subject_pack, validate_subject_pack
 
 __all__ = [
+    "IntegrityError",
     "SovereignIntegrityError",
     "build_sovereign_index",
     "build_subject_pack",

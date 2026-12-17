@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_rag import IntegrityError
 from agent_rag.cli import main
 from agent_rag.sovereign import (
     SovereignIntegrityError,
@@ -731,3 +732,371 @@ The café policy welcomes study groups every weekday afternoon.
     assert "z-cafe-doc" in hit_ids
     assert "a-decafeteria-doc" in hit_ids
     assert hit_ids.index("z-cafe-doc") < hit_ids.index("a-decafeteria-doc")
+
+
+def test_mutating_documents_relative_path_fails_verification_with_and_without_pinned_digest(
+    tmp_path: Path,
+) -> None:
+    import agent_rag.sovereign as sov
+
+    subject_dir = tmp_path / "relpath-pack"
+    init_community_subject(subject_dir, subject_id="relpath-pack", display_name="RelPath Pack")
+    baseline = build_sovereign_index(subject_dir)
+    trusted_sha = baseline.corpus_sha256
+
+    # 1. Mutating documents.relative_path alone breaks internal corpus_sha256 verification.
+    conn = sqlite3.connect(str(baseline.index_path))
+    try:
+        with conn:
+            conn.execute("UPDATE documents SET relative_path = 'clean/primary/forged-path.md'")
+    finally:
+        conn.close()
+
+    with pytest.raises(IntegrityError, match="Corpus SHA-256 mismatch"):
+        verify_index_integrity(baseline.index_path)
+
+    with pytest.raises(IntegrityError, match="Corpus SHA-256 mismatch"):
+        verify_quotation(baseline.index_path, "step-free access")
+
+    with pytest.raises(IntegrityError, match="Corpus SHA-256 mismatch"):
+        search_sovereign_index(baseline.index_path, "accessibility")
+
+    # 2. Even if an attacker recomputes meta.corpus_sha256 after mutating relative_path,
+    #    external pinning via expected_corpus_sha256 rejects the altered relative_path!
+    recomputed = build_sovereign_index(subject_dir, output_dir=tmp_path / "relpath-recomputed")
+    conn = sqlite3.connect(str(recomputed.index_path))
+    try:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute("UPDATE documents SET relative_path = 'clean/primary/forged-path.md'")
+            s_row = conn.execute("SELECT * FROM sources").fetchone()
+            d_row = conn.execute("SELECT * FROM documents").fetchone()
+            p_rows = conn.execute(
+                "SELECT paragraph_number, locator, char_start, char_end FROM paragraphs ORDER BY paragraph_number ASC"
+            ).fetchall()
+            forged_corpus_sha = sov._compute_corpus_sha256(
+                [
+                    sov._canonical_source_entry(
+                        source_id=str(s_row["source_id"]),
+                        title=str(s_row["title"]),
+                        author=str(s_row["author"]),
+                        publication_year=int(s_row["publication_year"]),
+                        source_type=str(s_row["source_type"]),
+                        genre=str(s_row["genre"]),
+                        url=str(s_row["url"]),
+                        rights=str(s_row["rights"]),
+                        edition=str(s_row["edition"]),
+                        locator=str(s_row["locator"]),
+                    )
+                ],
+                [
+                    sov._canonical_document_entry(
+                        document_id=str(d_row["document_id"]),
+                        source_id=str(d_row["source_id"]),
+                        work_title=str(d_row["work_title"]),
+                        document_title=str(d_row["document_title"]),
+                        author=str(d_row["author"]),
+                        composed_year=int(d_row["composed_year"]),
+                        publication_year=int(d_row["publication_year"]),
+                        source_type=str(d_row["source_type"]),
+                        rights=str(d_row["rights"]),
+                        url=str(d_row["url"]),
+                        edition=str(d_row["edition"]),
+                        locator=str(d_row["locator"]),
+                        superseded_by=str(d_row["superseded_by"]),
+                        relative_path=str(d_row["relative_path"]),
+                        sha256=str(d_row["sha256"]),
+                        paragraphs=[dict(r) for r in p_rows],
+                    )
+                ],
+            )
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'corpus_sha256'", (forged_corpus_sha,))
+    finally:
+        conn.close()
+
+    assert forged_corpus_sha != trusted_sha
+    with pytest.raises(IntegrityError, match="trusted expected digest"):
+        verify_quotation(
+            recomputed.index_path,
+            "step-free access",
+            expected_corpus_sha256=trusted_sha,
+        )
+    with pytest.raises(IntegrityError, match="trusted expected digest"):
+        search_sovereign_index(
+            recomputed.index_path,
+            "accessibility",
+            expected_corpus_sha256=trusted_sha,
+        )
+
+
+def test_empty_and_malformed_expected_corpus_sha256_rejected_in_api_and_cli(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    assert IntegrityError is SovereignIntegrityError
+
+    subject_dir = tmp_path / "expected-sha-pack"
+    init_community_subject(subject_dir, subject_id="expected-sha-pack", display_name="Expected SHA Pack")
+    built = build_sovereign_index(subject_dir)
+
+    invalid_digests = [
+        "",
+        "   ",
+        "not-a-sha256",
+        "a" * 63,
+        "g" * 64,
+        f"{built.corpus_sha256}\n",
+        f" {built.corpus_sha256}",
+    ]
+    for bad_digest in invalid_digests:
+        with pytest.raises(IntegrityError, match="expected_corpus_sha256"):
+            verify_index_integrity(built.index_path, expected_corpus_sha256=bad_digest)
+        with pytest.raises(IntegrityError, match="expected_corpus_sha256"):
+            verify_quotation(built.index_path, "step-free access", expected_corpus_sha256=bad_digest)
+        with pytest.raises(IntegrityError, match="expected_corpus_sha256"):
+            search_sovereign_index(
+                built.index_path,
+                "accessibility",
+                verify_integrity=False,
+                expected_corpus_sha256=bad_digest,
+            )
+
+    # Uppercase valid 64-hex SHA-256 is accepted cleanly.
+    upper_valid = built.corpus_sha256.upper()
+    assert verify_index_integrity(built.index_path, expected_corpus_sha256=upper_valid)["corpus_sha256"] == built.corpus_sha256
+
+    # CLI must exit non-zero (2) with a clean message when --expected-sha256 is empty or malformed.
+    assert (
+        main(
+            [
+                "search",
+                str(built.index_path),
+                "accessibility",
+                "--expected-sha256",
+                "",
+            ]
+        )
+        == 2
+    )
+    search_err_text = capsys.readouterr().out
+    assert "INTEGRITY ERROR" in search_err_text
+
+    assert (
+        main(
+            [
+                "verify-quote",
+                str(built.index_path),
+                "--quote",
+                "The assembly adopted step-free access for all public sessions",
+                "--expected-sha256",
+                "",
+                "--json",
+            ]
+        )
+        == 2
+    )
+    vq_empty_json = json.loads(capsys.readouterr().out)
+    assert vq_empty_json["verified"] is False
+    assert vq_empty_json["reason"] == "integrity_error"
+
+    assert (
+        main(
+            [
+                "verify-quote",
+                str(built.index_path),
+                "--quote",
+                "The assembly adopted step-free access for all public sessions",
+                "--expected-sha256",
+                "not-a-sha256",
+            ]
+        )
+        == 2
+    )
+    vq_bad_text = capsys.readouterr().out
+    assert "INTEGRITY ERROR" in vq_bad_text
+
+
+def test_manifest_verification_runs_inside_pinned_read_snapshot_and_catches_fts_shadow_tampering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_rag.sovereign as sov
+
+    subject_dir = tmp_path / "manifest-snapshot-pack"
+    init_community_subject(subject_dir, subject_id="manifest-snapshot-pack", display_name="Manifest Snapshot Pack")
+    built = build_sovereign_index(subject_dir)
+
+    # 1. Prove that when _verify_manifest_for_db hashes db_path, the read-only SQLite connection
+    #    has ALREADY pinned its SHARED read snapshot (blocking any concurrent writer during file hashing!).
+    real_sha256_file = sov._sha256_file
+    lock_observations: list[str] = []
+
+    def spy_sha256_while_locked(path: Path) -> str:
+        if path.resolve() == built.index_path.resolve():
+            attacker = sqlite3.connect(str(built.index_path), timeout=0.05)
+            try:
+                attacker.execute("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES('delete-all')")
+                attacker.commit()
+                lock_observations.append("unexpected_write_succeeded")
+            except sqlite3.OperationalError as exc:
+                lock_observations.append(f"blocked:{exc}")
+            finally:
+                attacker.close()
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(sov, "_sha256_file", spy_sha256_while_locked)
+    hits = search_sovereign_index(
+        built.index_path,
+        "accessibility",
+        manifest_path=built.manifest_path,
+    )
+    assert len(hits) >= 1
+    assert len(lock_observations) == 1
+    assert lock_observations[0].startswith("blocked:")
+    monkeypatch.setattr(sov, "_sha256_file", real_sha256_file)
+
+    # 2. Reject unexpected -wal / -journal sidecars next to an immutable snapshot.
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{built.index_path}{suffix}")
+        sidecar.write_bytes(b"rogue-sidecar")
+        try:
+            with pytest.raises(IntegrityError, match="Unexpected SQLite sidecar"):
+                verify_index_integrity(built.index_path, manifest_path=built.manifest_path)
+        finally:
+            sidecar.unlink()
+
+    # 3. Mutating paragraphs_fts shadow data ('delete-all' wipes FTS shadow tables while leaving
+    #    documents/paragraphs/sources intact, even under macOS SQLITE_DBCONFIG_DEFENSIVE) fails verification
+    #    BOTH with manifest_path (SQLite file digest mismatch) AND without manifest_path (fts_sha256 mismatch).
+    fts_tampered = build_sovereign_index(subject_dir, output_dir=tmp_path / "fts-tampered")
+    conn = sqlite3.connect(str(fts_tampered.index_path))
+    try:
+        with conn:
+            conn.execute("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES('delete-all')")
+    finally:
+        conn.close()
+
+    with pytest.raises(IntegrityError, match="SQLite file SHA-256 mismatch"):
+        search_sovereign_index(
+            fts_tampered.index_path,
+            "accessibility",
+            manifest_path=fts_tampered.manifest_path,
+        )
+
+    with pytest.raises(IntegrityError, match="SQLite file SHA-256 mismatch"):
+        verify_quotation(
+            fts_tampered.index_path,
+            "step-free access",
+            manifest_path=fts_tampered.manifest_path,
+        )
+
+    with pytest.raises(IntegrityError, match="FTS5 shadow-table SHA-256 mismatch"):
+        search_sovereign_index(fts_tampered.index_path, "accessibility")
+
+
+def test_multilingual_search_and_quote_verification_plus_exact_cafe_tie_breaking(tmp_path: Path) -> None:
+    import unicodedata
+
+    subject_dir = tmp_path / "multilingual-pack"
+    init_community_subject(subject_dir, subject_id="multilingual-pack", display_name="Multilingual Pack")
+
+    (subject_dir / "clean" / "primary" / "korean.md").write_text(
+        """---
+document_id: doc-korean
+source_id: multilingual-pack-adopted-resolutions
+work_title: Multilingual Pack Adopted Resolutions
+document_title: Korean Language Note
+author: Multilingual Pack
+composed_year: 2026
+source_type: primary
+---
+지역 공동체는 한국어 자료실을 매주 토요일마다 운영합니다.
+""",
+        encoding="utf-8",
+    )
+    (subject_dir / "clean" / "primary" / "greek.md").write_text(
+        """---
+document_id: doc-greek
+source_id: multilingual-pack-adopted-resolutions
+work_title: Multilingual Pack Adopted Resolutions
+document_title: Greek Symposium Note
+author: Multilingual Pack
+composed_year: 2026
+source_type: primary
+---
+Στην Αθήνα η φιλοσοφία ενώνει τους πολίτες σε ανοιχτό διάλογο.
+""",
+        encoding="utf-8",
+    )
+    (subject_dir / "clean" / "primary" / "cyrillic.md").write_text(
+        """---
+document_id: doc-cyrillic
+source_id: multilingual-pack-adopted-resolutions
+work_title: Multilingual Pack Adopted Resolutions
+document_title: Cyrillic Wellness Note
+author: Multilingual Pack
+composed_year: 2026
+source_type: primary
+---
+Утренняя Йога помогает соседям сохранять спокойствие и здоровье.
+""",
+        encoding="utf-8",
+    )
+    (subject_dir / "clean" / "primary" / "cafe-plain.md").write_text(
+        """---
+document_id: a-cafe-plain
+source_id: multilingual-pack-adopted-resolutions
+work_title: Multilingual Pack Adopted Resolutions
+document_title: Study Table Note
+author: Multilingual Pack
+composed_year: 2026
+source_type: primary
+---
+The cafe study table opens at noon for neighborhood guests.
+""",
+        encoding="utf-8",
+    )
+    (subject_dir / "clean" / "primary" / "cafe-accented.md").write_text(
+        """---
+document_id: z-cafe-accented
+source_id: multilingual-pack-adopted-resolutions
+work_title: Multilingual Pack Adopted Resolutions
+document_title: Study Table Note
+author: Multilingual Pack
+composed_year: 2026
+source_type: primary
+---
+The café study table opens at noon for neighborhood guests.
+""",
+        encoding="utf-8",
+    )
+
+    built = build_sovereign_index(subject_dir)
+
+    # 1. Hangul, Greek, and Cyrillic exact searches & quote verifications work (including NFD Jamo query input).
+    for query_term, expected_doc, exact_quote in [
+        ("한국어", "doc-korean", "한국어 자료실을 매주 토요일마다 운영합니다."),
+        (unicodedata.normalize("NFD", "한국어"), "doc-korean", "한국어 자료실을 매주 토요일마다 운영합니다."),
+        ("Αθήνα", "doc-greek", "Στην Αθήνα η φιλοσοφία ενώνει τους πολίτες"),
+        ("Йога", "doc-cyrillic", "Утренняя Йога помогает соседям"),
+    ]:
+        hits = search_sovereign_index(built.index_path, query_term, top_k=5)
+        assert any(hit.document_id == expected_doc for hit in hits), f"Missing {expected_doc} for {query_term!r}"
+
+        verdict = verify_quotation(built.index_path, exact_quote)
+        assert verdict.verified is True
+        assert verdict.document_id == expected_doc
+        assert verdict.verbatim_quote == exact_quote
+
+    # 2. Bidirectional cafe <-> café search works, AND searching accented 'café' ranks exact 'café'
+    #    strictly above unaccented 'cafe' (even though 'a-cafe-plain' sorts earlier by document_id!).
+    plain_hits = search_sovereign_index(built.index_path, "cafe", top_k=5)
+    plain_ids = [hit.document_id for hit in plain_hits]
+    assert "a-cafe-plain" in plain_ids
+    assert "z-cafe-accented" in plain_ids
+
+    accented_hits = search_sovereign_index(built.index_path, "café", top_k=5)
+    accented_ids = [hit.document_id for hit in accented_hits]
+    assert "z-cafe-accented" in accented_ids
+    assert "a-cafe-plain" in accented_ids
+    assert accented_ids.index("z-cafe-accented") < accented_ids.index("a-cafe-plain")

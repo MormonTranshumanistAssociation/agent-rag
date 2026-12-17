@@ -22,6 +22,7 @@ from .subject_pack import load_subject_pack, validate_subject_pack
 
 SOVEREIGN_SCHEMA_VERSION = "2"
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SHA256_HEX_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 ELLIPSIS_SPLICE_PATTERN = re.compile(r"(?:\.\s*\.\s*\.|\u2026|\[\s*(?:\.\.\.|\u2026)\s*\])")
 PARAGRAPH_BREAK_PATTERN = re.compile(r"\n(?:[ \t]*\n)+")
 
@@ -92,6 +93,9 @@ DASH_EQUIVALENTS = {"\u2013", "\u2014", "\u2012", "\u2015"}
 
 class SovereignIntegrityError(RuntimeError):
     """Raised when a stored SQLite snapshot fails cryptographic or structural integrity checks."""
+
+
+IntegrityError = SovereignIntegrityError
 
 
 @dataclass(frozen=True)
@@ -238,6 +242,14 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _validate_sha256_hex(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not SHA256_HEX_PATTERN.fullmatch(value):
+        raise SovereignIntegrityError(
+            f"Invalid {field_name} {value!r}: expected 64-character hexadecimal SHA-256 digest"
+        )
+    return value.lower()
+
+
 def _atomic_write_text(target_path: Path, content: str) -> None:
     tmp_fd, tmp_raw = tempfile.mkstemp(
         dir=str(target_path.parent),
@@ -367,6 +379,7 @@ def _canonical_document_entry(
     edition: str,
     locator: str,
     superseded_by: str,
+    relative_path: str,
     sha256: str,
     paragraphs: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
@@ -385,9 +398,45 @@ def _canonical_document_entry(
         "edition": edition,
         "locator": locator,
         "superseded_by": superseded_by,
+        "relative_path": relative_path,
         "sha256": sha256,
         "paragraphs": list(paragraphs),
     }
+
+
+def _compute_fts_shadow_sha256(conn: sqlite3.Connection) -> str:
+    """Compute a SHA-256 digest over FTS5 shadow tables inside the current transaction."""
+    digest = hashlib.sha256()
+    try:
+        for row in conn.execute("SELECT k, v FROM paragraphs_fts_config ORDER BY k ASC"):
+            digest.update(b"cfg:")
+            digest.update(repr((row[0], row[1])).encode("utf-8"))
+            digest.update(b"\n")
+        for row in conn.execute("SELECT id, block FROM paragraphs_fts_data ORDER BY id ASC"):
+            digest.update(b"dat:")
+            digest.update(str(int(row[0])).encode("ascii"))
+            digest.update(b":")
+            block = bytes(row[1]) if row[1] is not None else b""
+            digest.update(str(len(block)).encode("ascii"))
+            digest.update(b":")
+            digest.update(block)
+            digest.update(b"\n")
+        for row in conn.execute("SELECT id, sz FROM paragraphs_fts_docsize ORDER BY id ASC"):
+            digest.update(b"sz:")
+            digest.update(str(int(row[0])).encode("ascii"))
+            digest.update(b":")
+            sz = bytes(row[1]) if row[1] is not None else b""
+            digest.update(str(len(sz)).encode("ascii"))
+            digest.update(b":")
+            digest.update(sz)
+            digest.update(b"\n")
+        for row in conn.execute("SELECT segid, term, pgno FROM paragraphs_fts_idx ORDER BY segid ASC, term ASC"):
+            digest.update(b"idx:")
+            digest.update(repr((row[0], bytes(row[1]) if isinstance(row[1], (bytes, bytearray, memoryview)) else row[1], row[2])).encode("utf-8"))
+            digest.update(b"\n")
+    except sqlite3.Error as exc:
+        raise SovereignIntegrityError(f"Failed reading FTS5 shadow tables for integrity check: {exc}") from exc
+    return digest.hexdigest()
 
 
 def _resolve_sqlite_path(index_path: Path | str) -> Path:
@@ -413,9 +462,8 @@ def _resolve_sqlite_path(index_path: Path | str) -> Path:
     raise FileNotFoundError(f"Sovereign SQLite index not found at {candidate}")
 
 
-def _connect_readonly(index_path: Path | str) -> sqlite3.Connection:
-    resolved = _resolve_sqlite_path(index_path).resolve()
-    posix_path = resolved.as_posix()
+def _connect_readonly(resolved_db_path: Path) -> sqlite3.Connection:
+    posix_path = resolved_db_path.resolve().as_posix()
     if not posix_path.startswith("/"):
         posix_path = "/" + posix_path
     encoded_path = quote(posix_path, safe="/:")
@@ -429,12 +477,13 @@ def _connect_readonly(index_path: Path | str) -> sqlite3.Connection:
 
 
 @contextlib.contextmanager
-def _readonly_snapshot_transaction(index_path: Path | str) -> Iterator[sqlite3.Connection]:
+def _readonly_snapshot_transaction(index_path: Path | str) -> Iterator[Tuple[sqlite3.Connection, Path]]:
     """Pin a single consistent read-only SQLite transaction across integrity verification and querying."""
-    conn = _connect_readonly(index_path)
+    resolved_db = _resolve_sqlite_path(index_path).resolve()
+    conn = _connect_readonly(resolved_db)
     try:
         conn.execute("BEGIN")
-        yield conn
+        yield conn, resolved_db
     finally:
         try:
             if conn.in_transaction:
@@ -444,67 +493,148 @@ def _readonly_snapshot_transaction(index_path: Path | str) -> Iterator[sqlite3.C
         conn.close()
 
 
-def _resolve_external_trust_expectations(
-    *,
-    index_path: Path | str,
-    expected_corpus_sha256: str | None = None,
-    manifest_path: Path | str | None = None,
-) -> str | None:
-    resolved_expected = expected_corpus_sha256.strip().lower() if expected_corpus_sha256 else None
-
-    if manifest_path is not None:
-        m_path = Path(manifest_path)
-        if not m_path.is_file():
-            raise SovereignIntegrityError(f"Trusted manifest file not found: {m_path}")
-        try:
-            manifest_data = json.loads(m_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise SovereignIntegrityError(f"Could not parse trusted manifest {m_path}: {exc}") from exc
-
-        if not isinstance(manifest_data, dict):
-            raise SovereignIntegrityError(f"Trusted manifest {m_path} must contain a JSON object")
-
-        manifest_corpus_sha = str(manifest_data.get("corpus_sha256") or "").strip().lower()
-        if not manifest_corpus_sha:
-            raise SovereignIntegrityError(f"Trusted manifest {m_path} is missing corpus_sha256")
-
-        if resolved_expected is not None and resolved_expected != manifest_corpus_sha:
+def _check_no_sqlite_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
             raise SovereignIntegrityError(
-                f"Expected corpus SHA-256 ({resolved_expected}) conflicts with manifest ({manifest_corpus_sha})"
+                f"Unexpected SQLite sidecar '{sidecar.name}' next to immutable snapshot {db_path.name}"
             )
-        resolved_expected = manifest_corpus_sha
 
-        manifest_index_sha = str(manifest_data.get("index_sha256") or "").strip().lower()
-        if manifest_index_sha:
-            resolved_db = _resolve_sqlite_path(index_path)
-            actual_index_sha = _sha256_file(resolved_db).lower()
-            if actual_index_sha != manifest_index_sha:
-                raise SovereignIntegrityError(
-                    f"SQLite file SHA-256 mismatch against trusted manifest "
-                    f"(expected {manifest_index_sha}, got {actual_index_sha})"
-                )
 
-    return resolved_expected
+def _verify_manifest_for_db(
+    conn: sqlite3.Connection,
+    *,
+    db_path: Path,
+    manifest_path: Path | str,
+    stored_corpus_sha: str,
+    data_version_before: int,
+    expected_corpus_sha256: str | None,
+) -> str:
+    """Verify manifest digests AFTER the SQLite read transaction has already pinned its snapshot."""
+    _check_no_sqlite_sidecars(db_path)
+
+    m_path = Path(manifest_path)
+    if not m_path.is_file():
+        raise SovereignIntegrityError(f"Trusted manifest file not found: {m_path}")
+    try:
+        manifest_data = json.loads(m_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SovereignIntegrityError(f"Could not parse trusted manifest {m_path}: {exc}") from exc
+
+    if not isinstance(manifest_data, dict):
+        raise SovereignIntegrityError(f"Trusted manifest {m_path} must contain a JSON object")
+
+    manifest_corpus_sha = _validate_sha256_hex(
+        manifest_data.get("corpus_sha256"),
+        "manifest.corpus_sha256",
+    )
+    if expected_corpus_sha256 is not None and expected_corpus_sha256 != manifest_corpus_sha:
+        raise SovereignIntegrityError(
+            f"Expected corpus SHA-256 ({expected_corpus_sha256}) conflicts with manifest ({manifest_corpus_sha})"
+        )
+    if manifest_corpus_sha != stored_corpus_sha:
+        raise SovereignIntegrityError(
+            f"Snapshot meta.corpus_sha256 ({stored_corpus_sha}) mismatches manifest ({manifest_corpus_sha})"
+        )
+
+    has_index_sha = "index_sha256" in manifest_data
+    has_sqlite_sha = "sqlite_sha256" in manifest_data
+    if not has_index_sha and not has_sqlite_sha:
+        raise SovereignIntegrityError(
+            "Trusted manifest is missing required 'sqlite_sha256' / 'index_sha256' digest"
+        )
+    expected_sqlite_shas: List[Tuple[str, str]] = []
+    if has_sqlite_sha:
+        expected_sqlite_shas.append(
+            ("manifest.sqlite_sha256", _validate_sha256_hex(manifest_data.get("sqlite_sha256"), "manifest.sqlite_sha256"))
+        )
+    if has_index_sha:
+        expected_sqlite_shas.append(
+            ("manifest.index_sha256", _validate_sha256_hex(manifest_data.get("index_sha256"), "manifest.index_sha256"))
+        )
+    if len({digest for _, digest in expected_sqlite_shas}) > 1:
+        raise SovereignIntegrityError("Trusted manifest has conflicting 'sqlite_sha256' and 'index_sha256' digests")
+    manifest_sqlite_sha = expected_sqlite_shas[0][1]
+
+    actual_sqlite_sha = _sha256_file(db_path).lower()
+    _check_no_sqlite_sidecars(db_path)
+    if actual_sqlite_sha != manifest_sqlite_sha:
+        raise SovereignIntegrityError(
+            f"SQLite file SHA-256 mismatch against trusted manifest "
+            f"(expected {manifest_sqlite_sha}, got {actual_sqlite_sha})"
+        )
+
+    dv_after_row = conn.execute("PRAGMA data_version").fetchone()
+    data_version_after = int(dv_after_row[0]) if dv_after_row is not None else 0
+    if data_version_after != data_version_before:
+        raise SovereignIntegrityError(
+            f"SQLite PRAGMA data_version changed during manifest verification "
+            f"({data_version_before} -> {data_version_after})"
+        )
+
+    return manifest_corpus_sha
 
 
 def _verify_corpus_and_documents(
     conn: sqlite3.Connection,
     *,
+    db_path: Path | None = None,
     expected_corpus_sha256: str | None = None,
+    manifest_path: Path | str | None = None,
 ) -> Dict[str, Any]:
-    meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
-    meta = {str(row["key"]): str(row["value"]) for row in meta_rows}
-    stored_corpus_sha = meta.get("corpus_sha256", "").strip().lower()
-    if not stored_corpus_sha:
-        raise SovereignIntegrityError("Missing corpus_sha256 in snapshot metadata")
-
+    validated_expected: str | None = None
     if expected_corpus_sha256 is not None:
-        normalized_expected = expected_corpus_sha256.strip().lower()
-        if stored_corpus_sha != normalized_expected:
-            raise SovereignIntegrityError(
-                f"Snapshot corpus_sha256 ({stored_corpus_sha}) does not match trusted expected digest "
-                f"({normalized_expected})"
-            )
+        validated_expected = _validate_sha256_hex(expected_corpus_sha256, "expected_corpus_sha256")
+
+    if db_path is not None:
+        _check_no_sqlite_sidecars(db_path)
+
+    # 1. Execute a real table SELECT FIRST so SQLite acquires the shared read lock and pins the snapshot
+    #    before sampling PRAGMA data_version or hashing db_path on disk.
+    try:
+        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        dv_before_row = conn.execute("PRAGMA data_version").fetchone()
+    except sqlite3.Error as exc:
+        if db_path is not None:
+            _check_no_sqlite_sidecars(db_path)
+        raise SovereignIntegrityError(f"Failed to pin read-only SQLite snapshot: {exc}") from exc
+    data_version_before = int(dv_before_row[0]) if dv_before_row is not None else 0
+
+    meta = {str(row["key"]): str(row["value"]) for row in meta_rows}
+    if "corpus_sha256" not in meta:
+        raise SovereignIntegrityError("Missing corpus_sha256 in snapshot metadata")
+    stored_corpus_sha = _validate_sha256_hex(meta["corpus_sha256"], "meta.corpus_sha256")
+
+    # 2. If an external manifest was supplied, verify file hash & absence of WAL/journal sidecars
+    #    while the pinned read transaction is active.
+    if manifest_path is not None:
+        if db_path is None:
+            raise SovereignIntegrityError("db_path is required when verifying against manifest_path")
+        validated_expected = _verify_manifest_for_db(
+            conn,
+            db_path=db_path,
+            manifest_path=manifest_path,
+            stored_corpus_sha=stored_corpus_sha,
+            data_version_before=data_version_before,
+            expected_corpus_sha256=validated_expected,
+        )
+
+    if validated_expected is not None and stored_corpus_sha != validated_expected:
+        raise SovereignIntegrityError(
+            f"Snapshot corpus_sha256 ({stored_corpus_sha}) does not match trusted expected digest "
+            f"({validated_expected})"
+        )
+
+    # 3. Verify FTS5 shadow-table digest stored in meta (catches FTS shadow mutations even without manifest).
+    if "fts_sha256" not in meta:
+        raise SovereignIntegrityError("Missing fts_sha256 in snapshot metadata")
+    stored_fts_sha = _validate_sha256_hex(meta["fts_sha256"], "meta.fts_sha256")
+    actual_fts_sha = _compute_fts_shadow_sha256(conn)
+    if actual_fts_sha != stored_fts_sha:
+        raise SovereignIntegrityError(
+            f"FTS5 shadow-table SHA-256 mismatch (expected {stored_fts_sha}, got {actual_fts_sha})"
+        )
 
     source_rows = conn.execute(
         """
@@ -541,8 +671,8 @@ def _verify_corpus_and_documents(
         SELECT
             document_id, source_id, work_title, document_title, author,
             composed_year, publication_year, source_type, rights, url,
-            edition, locator, superseded_by, sha256, char_length,
-            paragraph_count, text
+            edition, locator, superseded_by, relative_path, sha256,
+            char_length, paragraph_count, text
         FROM documents
         ORDER BY document_id ASC
         """
@@ -578,6 +708,10 @@ def _verify_corpus_and_documents(
         src_id = str(row["source_id"])
         if src_id not in known_sources:
             raise SovereignIntegrityError(f"Document '{doc_id}' references missing source '{src_id}'")
+
+        rel_path = str(row["relative_path"])
+        if not rel_path.strip():
+            raise SovereignIntegrityError(f"Document '{doc_id}' has empty relative_path")
 
         doc_text = str(row["text"])
         expected_doc_sha = str(row["sha256"])
@@ -690,6 +824,7 @@ def _verify_corpus_and_documents(
                 edition=str(row["edition"]),
                 locator=doc_locator,
                 superseded_by=str(row["superseded_by"]),
+                relative_path=rel_path,
                 sha256=expected_doc_sha,
                 paragraphs=canonical_paras,
             )
@@ -709,10 +844,10 @@ def _verify_corpus_and_documents(
         raise SovereignIntegrityError(
             f"Corpus SHA-256 mismatch (expected {stored_corpus_sha}, got {computed_corpus_sha})"
         )
-    if expected_corpus_sha256 is not None and computed_corpus_sha != expected_corpus_sha256.strip().lower():
+    if validated_expected is not None and computed_corpus_sha != validated_expected:
         raise SovereignIntegrityError(
             f"Corpus SHA-256 mismatch against trusted expected digest "
-            f"(expected {expected_corpus_sha256.strip().lower()}, got {computed_corpus_sha})"
+            f"(expected {validated_expected}, got {computed_corpus_sha})"
         )
 
     return {
@@ -729,16 +864,15 @@ def verify_index_integrity(
     expected_corpus_sha256: str | None = None,
     manifest_path: Path | str | None = None,
 ) -> Dict[str, Any]:
-    """Verify every source, document, paragraph partition, and corpus digest inside one read transaction."""
-    resolved_expected = _resolve_external_trust_expectations(
-        index_path=index_path,
-        expected_corpus_sha256=expected_corpus_sha256,
-        manifest_path=manifest_path,
-    )
-    with _readonly_snapshot_transaction(index_path) as conn:
+    """Verify every source, document, paragraph partition, FTS shadow table, and manifest inside one read snapshot."""
+    if expected_corpus_sha256 is not None:
+        _validate_sha256_hex(expected_corpus_sha256, "expected_corpus_sha256")
+    with _readonly_snapshot_transaction(index_path) as (conn, resolved_db):
         return _verify_corpus_and_documents(
             conn,
-            expected_corpus_sha256=resolved_expected,
+            db_path=resolved_db,
+            expected_corpus_sha256=expected_corpus_sha256,
+            manifest_path=manifest_path,
         )
 
 
@@ -867,7 +1001,7 @@ def build_sovereign_index(
         )
 
     rights_inventory: Dict[str, int] = {}
-    prepared_docs: List[Tuple[Any, Any, str, str, str, str, str, List[ParagraphSpan]]] = []
+    prepared_docs: List[Tuple[Any, Any, str, str, str, str, str, str, List[ParagraphSpan]]] = []
     document_hash_entries: List[Dict[str, Any]] = []
 
     for document in sorted_documents:
@@ -893,6 +1027,7 @@ def build_sovereign_index(
         if superseded_by and superseded_by == document.document_id:
             raise ValueError(f"Document '{document.document_id}' cannot supersede itself")
 
+        rel_path = document.path.relative_to(subject_path).as_posix()
         doc_sha256 = _sha256_text(document.text)
         paragraphs = split_paragraphs(document.document_id, document.text, base_locator=locator)
         if not paragraphs:
@@ -900,7 +1035,7 @@ def build_sovereign_index(
 
         rights_inventory[rights] = rights_inventory.get(rights, 0) + 1
         prepared_docs.append(
-            (document, source, rights, edition, locator, superseded_by, doc_sha256, paragraphs)
+            (document, source, rights, edition, locator, superseded_by, rel_path, doc_sha256, paragraphs)
         )
         document_hash_entries.append(
             _canonical_document_entry(
@@ -917,6 +1052,7 @@ def build_sovereign_index(
                 edition=edition,
                 locator=locator,
                 superseded_by=superseded_by,
+                relative_path=rel_path,
                 sha256=doc_sha256,
                 paragraphs=[
                     {
@@ -931,7 +1067,7 @@ def build_sovereign_index(
         )
 
     corpus_sha256 = _compute_corpus_sha256(source_hash_entries, document_hash_entries)
-    total_paragraphs = sum(len(item[7]) for item in prepared_docs)
+    total_paragraphs = sum(len(item[8]) for item in prepared_docs)
 
     sovereign_dir.mkdir(parents=True, exist_ok=True)
     target_db_path = sovereign_dir / f"{pack.profile.id}.sqlite"
@@ -982,10 +1118,10 @@ def build_sovereign_index(
                     edition,
                     locator,
                     superseded_by,
+                    rel_path,
                     doc_sha256,
                     paragraphs,
                 ) in prepared_docs:
-                    rel_path = document.path.relative_to(subject_path).as_posix()
                     conn.execute(
                         """
                         INSERT INTO documents (
@@ -1051,6 +1187,8 @@ def build_sovereign_index(
                             ),
                         )
 
+                conn.execute("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES('optimize')")
+
                 meta_entries = {
                     "schema_version": SOVEREIGN_SCHEMA_VERSION,
                     "subject_id": pack.profile.id,
@@ -1062,7 +1200,13 @@ def build_sovereign_index(
                 for key, value in sorted(meta_entries.items()):
                     conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, value))
 
-                conn.execute("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES('optimize')")
+            # Compute FTS5 shadow digest AFTER transaction commit so FTS5 xCommit has flushed all segments.
+            fts_sha256 = _compute_fts_shadow_sha256(conn)
+            with conn:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('fts_sha256', ?)",
+                    (fts_sha256,),
+                )
             conn.execute("VACUUM")
         finally:
             conn.close()
@@ -1084,6 +1228,7 @@ def build_sovereign_index(
         "subject_name": pack.profile.display_name,
         "index_filename": target_db_path.name,
         "index_sha256": index_sha256,
+        "sqlite_sha256": index_sha256,
         "corpus_sha256": corpus_sha256,
         "source_count": len(sorted_sources),
         "document_count": len(prepared_docs),
@@ -1110,24 +1255,56 @@ def build_sovereign_index(
     )
 
 
-def _fold_diacritics(text: str) -> str:
-    """Fold Unicode diacritics (NFKD without combining marks) and lowercase for accent-insensitive token comparison."""
-    decomposed = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+def _fold_latin_diacritics(text: str) -> str:
+    """Fold non-spacing diacritics ONLY on Latin base characters; keep Hangul, Greek, Cyrillic, etc. intact in NFC."""
+    nfd = unicodedata.normalize("NFD", text)
+    out: List[str] = []
+    current_base_is_latin = False
+    for ch in nfd:
+        cat = unicodedata.category(ch)
+        if cat.startswith("M"):
+            if current_base_is_latin and cat == "Mn":
+                continue
+            out.append(ch)
+        else:
+            current_base_is_latin = "LATIN" in unicodedata.name(ch, "")
+            out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out)).lower()
 
 
-def _extract_folded_word_tokens(text: str) -> Set[str]:
-    folded = _fold_diacritics(text)
-    return {
-        tok.strip("_")
-        for tok in re.findall(r"[\w]+", folded, flags=re.UNICODE)
-        if tok.strip("_")
-    }
+def _extract_unicode_words(text: str) -> List[str]:
+    """Extract NFC word tokens keeping Unicode combining marks (Mn/Mc/Me) attached to their base letters."""
+    nfc_lower = unicodedata.normalize("NFC", text).lower()
+    words: List[str] = []
+    buf: List[str] = []
+    for ch in nfc_lower:
+        cat = unicodedata.category(ch)
+        if ch.isalnum() or ch == "_":
+            buf.append(ch)
+        elif cat.startswith("M") and buf:
+            buf.append(ch)
+        else:
+            if buf:
+                tok = "".join(buf).strip("_")
+                if tok and any(c.isalnum() for c in tok):
+                    words.append(tok)
+                buf = []
+    if buf:
+        tok = "".join(buf).strip("_")
+        if tok and any(c.isalnum() for c in tok):
+            words.append(tok)
+    return words
+
+
+def _extract_nfc_and_latin_folded_words(text: str) -> Tuple[Set[str], Set[str]]:
+    nfc_words = set(_extract_unicode_words(text))
+    latin_folded_words = {_fold_latin_diacritics(word) for word in nfc_words}
+    return nfc_words, latin_folded_words
 
 
 def _stem_prefix(token: str) -> str | None:
-    """Derive a conservative prefix root so inflections ('adopted'/'accessibility') match cleanly."""
-    if len(token) < 5 or not token.isalpha():
+    """Derive a conservative ASCII English prefix root so inflections ('adopted'/'accessibility') match cleanly."""
+    if len(token) < 5 or not token.isascii() or not token.isalpha():
         return None
     for suffix in (
         "ibility",
@@ -1155,14 +1332,14 @@ def _stem_prefix(token: str) -> str | None:
 
 
 def tokenize_search_query(query: str) -> List[str]:
-    """Extract safe, diacritic-folded alphanumeric/Unicode word tokens from arbitrary natural-language input."""
-    folded_query = _fold_diacritics(query)
-    raw_tokens = [tok.strip("_") for tok in re.findall(r"[\w]+", folded_query, flags=re.UNICODE)]
-    cleaned = [tok for tok in raw_tokens if tok]
+    """Extract safe NFC word tokens from arbitrary natural-language input without decomposing non-Latin scripts."""
+    cleaned = _extract_unicode_words(query)
     if not cleaned:
         return []
 
-    content_tokens = [tok for tok in cleaned if tok not in QUESTION_STOPWORDS]
+    content_tokens = [
+        tok for tok in cleaned if _fold_latin_diacritics(tok) not in QUESTION_STOPWORDS
+    ]
     selected = content_tokens if content_tokens else cleaned
 
     deduped: List[str] = []
@@ -1174,37 +1351,51 @@ def tokenize_search_query(query: str) -> List[str]:
     return deduped
 
 
+def _is_alpha_with_optional_marks(token: str) -> bool:
+    return bool(token) and any(ch.isalpha() for ch in token) and all(
+        ch.isalpha() or unicodedata.category(ch).startswith("M") for ch in token
+    )
+
+
 def _build_fts5_or_expression(tokens: Sequence[str]) -> str:
     clauses: List[str] = []
     for token in tokens:
-        safe = re.sub(r"[^\w]", "", _fold_diacritics(token), flags=re.UNICODE)
-        if not safe:
+        words = _extract_unicode_words(token)
+        if not words:
             continue
+        safe = "".join(words)
         stem = _stem_prefix(safe)
         if stem and stem != safe:
             clauses.append(f'("{safe}" OR "{stem}"*)')
-        elif len(safe) >= 4 and safe.isalpha():
+        elif len(safe) >= 4 and _is_alpha_with_optional_marks(safe):
             clauses.append(f'"{safe}"*')
         else:
             clauses.append(f'"{safe}"')
     return " OR ".join(clauses)
 
 
-def _score_token_against_words(query_token: str, haystack_words: Set[str]) -> Tuple[int, int]:
-    """Return (exact_whole_word_hit, prefix_word_hit) without matching mid-word substrings."""
-    folded_token = _fold_diacritics(query_token)
-    if not folded_token:
-        return (0, 0)
-    if folded_token in haystack_words:
-        return (1, 1)
+def _score_token_against_words(
+    query_token_nfc: str,
+    nfc_words: Set[str],
+    latin_folded_words: Set[str],
+) -> Tuple[int, int, int]:
+    """Return (verbatim_word_hit, latin_folded_word_hit, prefix_word_hit) without matching mid-word substrings."""
+    q_nfc = unicodedata.normalize("NFC", query_token_nfc).lower()
+    if not q_nfc:
+        return (0, 0, 0)
 
-    stem = _stem_prefix(folded_token)
-    for word in haystack_words:
+    verbatim_hit = 1 if q_nfc in nfc_words else 0
+    q_folded = _fold_latin_diacritics(q_nfc)
+    if q_folded in latin_folded_words:
+        return (verbatim_hit, 1, 1)
+
+    stem = _stem_prefix(q_folded)
+    for word in latin_folded_words:
         if stem is not None and word.startswith(stem):
-            return (0, 1)
-        if len(folded_token) >= 4 and folded_token.isalpha() and word.startswith(folded_token):
-            return (0, 1)
-    return (0, 0)
+            return (0, 0, 1)
+        if len(q_folded) >= 4 and q_folded.isalpha() and word.startswith(q_folded):
+            return (0, 0, 1)
+    return (0, 0, 0)
 
 
 def search_sovereign_index(
@@ -1227,27 +1418,39 @@ def search_sovereign_index(
             f"Invalid source_type '{source_type}'. Expected one of: {', '.join(sorted(VALID_SOURCE_TYPES))}"
         )
 
-    resolved_expected = _resolve_external_trust_expectations(
-        index_path=index_path,
-        expected_corpus_sha256=expected_corpus_sha256,
-        manifest_path=manifest_path,
+    if expected_corpus_sha256 is not None:
+        _validate_sha256_hex(expected_corpus_sha256, "expected_corpus_sha256")
+
+    should_verify = (
+        verify_integrity
+        or (expected_corpus_sha256 is not None)
+        or (manifest_path is not None)
     )
-    should_verify = verify_integrity or (resolved_expected is not None)
 
     tokens = tokenize_search_query(query)
     if not tokens:
         if should_verify:
-            with _readonly_snapshot_transaction(index_path) as conn:
-                _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
+            with _readonly_snapshot_transaction(index_path) as (conn, resolved_db):
+                _verify_corpus_and_documents(
+                    conn,
+                    db_path=resolved_db,
+                    expected_corpus_sha256=expected_corpus_sha256,
+                    manifest_path=manifest_path,
+                )
         return []
 
     fts_expression = _build_fts5_or_expression(tokens)
     if not fts_expression:
         return []
 
-    with _readonly_snapshot_transaction(index_path) as conn:
+    with _readonly_snapshot_transaction(index_path) as (conn, resolved_db):
         if should_verify:
-            _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
+            _verify_corpus_and_documents(
+                conn,
+                db_path=resolved_db,
+                expected_corpus_sha256=expected_corpus_sha256,
+                manifest_path=manifest_path,
+            )
 
         where_clauses = ["paragraphs_fts MATCH ?"]
         params: List[Any] = [fts_expression]
@@ -1293,7 +1496,7 @@ def search_sovereign_index(
         """
         rows = conn.execute(sql, params).fetchall()
 
-        scored_hits: List[Tuple[Tuple[int, int, int, float, str, int], SearchHit]] = []
+        scored_hits: List[Tuple[Tuple[int, int, int, int, float, str, int], SearchHit]] = []
         for row in rows:
             char_start = int(row["char_start"])
             char_end = int(row["char_end"])
@@ -1307,7 +1510,7 @@ def search_sovereign_index(
 
             raw_bm25 = float(row["raw_bm25"])
             relevance = -raw_bm25
-            haystack_words = _extract_folded_word_tokens(
+            nfc_words, latin_folded_words = _extract_nfc_and_latin_folded_words(
                 " ".join(
                     [
                         para_text,
@@ -1317,16 +1520,22 @@ def search_sovereign_index(
                     ]
                 )
             )
-            exact_matches = 0
+            verbatim_matches = 0
+            folded_matches = 0
             prefix_matches = 0
             for tok in tokens:
-                exact_hit, prefix_hit = _score_token_against_words(tok, haystack_words)
-                exact_matches += exact_hit
-                prefix_matches += prefix_hit
+                v_hit, f_hit, p_hit = _score_token_against_words(tok, nfc_words, latin_folded_words)
+                verbatim_matches += v_hit
+                folded_matches += f_hit
+                prefix_matches += p_hit
 
             primary_priority = 1 if (prefer_primary and str(row["source_type"]) == "primary") else 0
             combined_score = round(
-                relevance + (exact_matches * 2.0) + ((prefix_matches - exact_matches) * 1.25) + (0.35 * primary_priority),
+                relevance
+                + (folded_matches * 2.0)
+                + (verbatim_matches * 0.25)
+                + ((prefix_matches - folded_matches) * 1.25)
+                + (0.35 * primary_priority),
                 6,
             )
 
@@ -1334,11 +1543,11 @@ def search_sovereign_index(
             hit = SearchHit(
                 paragraph_id=str(row["paragraph_id"]),
                 document_id=str(row["document_id"]),
-                source_type=str(row["source_type"]),
                 source_id=str(row["source_id"]),
                 work_title=str(row["work_title"]),
                 document_title=str(row["document_title"]),
                 author=str(row["author"]),
+                source_type=str(row["source_type"]),
                 publication_year=int(row["publication_year"]) if row["publication_year"] is not None else None,
                 composed_year=int(row["composed_year"]) if row["composed_year"] is not None else None,
                 edition=str(row["edition"]),
@@ -1355,7 +1564,8 @@ def search_sovereign_index(
             )
             sort_key = (
                 -prefix_matches,
-                -exact_matches,
+                -folded_matches,
+                -verbatim_matches,
                 -primary_priority,
                 raw_bm25,
                 hit.document_id,
@@ -1542,16 +1752,18 @@ def verify_quotation(
     manifest_path: Path | str | None = None,
 ) -> QuoteVerificationResult:
     """Verify that a quotation resolves to a contiguous verbatim span inside a single verified snapshot transaction."""
-    resolved_expected = _resolve_external_trust_expectations(
-        index_path=index_path,
-        expected_corpus_sha256=expected_corpus_sha256,
-        manifest_path=manifest_path,
-    )
+    if expected_corpus_sha256 is not None:
+        _validate_sha256_hex(expected_corpus_sha256, "expected_corpus_sha256")
 
     needle_norm, _, _ = _normalize_with_offsets(quote_text)
     if not needle_norm:
-        with _readonly_snapshot_transaction(index_path) as conn:
-            _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
+        with _readonly_snapshot_transaction(index_path) as (conn, resolved_db):
+            _verify_corpus_and_documents(
+                conn,
+                db_path=resolved_db,
+                expected_corpus_sha256=expected_corpus_sha256,
+                manifest_path=manifest_path,
+            )
         return QuoteVerificationResult(
             verified=False,
             reason="quote_empty",
@@ -1560,8 +1772,13 @@ def verify_quotation(
 
     has_splice_ellipsis = bool(ELLIPSIS_SPLICE_PATTERN.search(quote_text))
 
-    with _readonly_snapshot_transaction(index_path) as conn:
-        _verify_corpus_and_documents(conn, expected_corpus_sha256=resolved_expected)
+    with _readonly_snapshot_transaction(index_path) as (conn, resolved_db):
+        _verify_corpus_and_documents(
+            conn,
+            db_path=resolved_db,
+            expected_corpus_sha256=expected_corpus_sha256,
+            manifest_path=manifest_path,
+        )
 
         if source_id is not None:
             src_exists = conn.execute(
