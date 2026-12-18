@@ -130,6 +130,22 @@ def _write_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+# Files written by sync/eval tooling (not by the export builders). They must survive a rebuild:
+# losing sync-state.json in particular severs the link between local documents and remote ones.
+PRESERVED_TARGET_FILES = frozenset({"sync-state.json", "widget.html", "eval-results.json"})
+
+
+def _clean_target_dir(target_dir: Path) -> None:
+    """Remove stale export artifacts from ``target_dir`` while keeping runtime state files."""
+    for path in list(target_dir.iterdir()):
+        if path.name in PRESERVED_TARGET_FILES:
+            continue
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
 def write_target_exports(
     destination: Path,
     corpus_records: Sequence[Dict[str, Any]],
@@ -155,9 +171,8 @@ def write_target_exports(
     for target_name in resolved_targets:
         definition = EXPORT_TARGETS[target_name]
         target_dir = targets_dir / target_name
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
+        _clean_target_dir(target_dir)
 
         records = definition.builder(corpus_records, chunk_records)
         manifest = {

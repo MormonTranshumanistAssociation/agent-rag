@@ -75,7 +75,9 @@ def _load_aliases(subject_dir: Path) -> List[str]:
 def _load_sources(subject_dir: Path) -> Dict[str, SourceRecord]:
     data = _read_yaml(subject_dir / "sources.yaml")
     result: Dict[str, SourceRecord] = {}
-    for item in data.get("sources", []):
+    for index, item in enumerate(data.get("sources", []), start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"source #{index} in sources.yaml must be a mapping/object")
         source = SourceRecord(
             id=str(item.get("id", "")).strip(),
             title=str(item.get("title", "")).strip(),
@@ -186,7 +188,12 @@ def validate_subject_pack(subject_dir: Path | str) -> List[str]:
     seen_source_ids: set[str] = set()
     source_metadata: Dict[str, Dict[str, str]] = {}
     for index, item in enumerate(source_items, start=1):
-        missing_fields = sorted(field for field in REQUIRED_SOURCE_FIELDS if item.get(field) in (None, ""))
+        if not isinstance(item, dict):
+            errors.append(f"source #{index} must be a mapping/object, got {type(item).__name__}")
+            continue
+        missing_fields = sorted(
+            field for field in REQUIRED_SOURCE_FIELDS if not str(item.get(field) or "").strip()
+        )
         if missing_fields:
             errors.append(f"source #{index} is missing required fields: {', '.join(missing_fields)}")
         source_id = str(item.get("id", "")).strip()

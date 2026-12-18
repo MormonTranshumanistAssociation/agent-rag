@@ -310,3 +310,190 @@ def test_render_widget_html_includes_agent_id() -> None:
 
     assert "agent-123" in html_text
     assert "@elevenlabs/convai-widget-embed" in html_text
+
+
+# --- OPS-19: cursor pagination, path quoting, sync-state preservation, --rebuild ---------------------
+
+
+def _paged_client(monkeypatch, pages: dict, calls: list):
+    """Build an ElevenLabsClient whose HTTP transport is replaced by ``pages`` keyed by cursor."""
+    from agent_rag.elevenlabs import ElevenLabsClient
+
+    client = ElevenLabsClient("test-key")
+
+    def fake_request(method, path, *, query=None, json_body=None):
+        calls.append((method, path, dict(query or {})))
+        return pages[(query or {}).get("cursor")]
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    return client
+
+
+def test_list_knowledge_base_documents_follows_next_cursor_across_pages(monkeypatch) -> None:
+    calls: list = []
+    pages = {
+        None: {"documents": [{"id": f"d{i}"} for i in range(0, 100)], "has_more": True, "next_cursor": "c1"},
+        "c1": {"documents": [{"id": f"d{i}"} for i in range(100, 122)], "has_more": False, "next_cursor": None},
+    }
+    client = _paged_client(monkeypatch, pages, calls)
+
+    documents = client.list_knowledge_base_documents()
+
+    assert [d["id"] for d in documents] == [f"d{i}" for i in range(122)]
+    assert [c[2].get("cursor") for c in calls] == [None, "c1"]
+    assert all(c[1] == "/v1/convai/knowledge-base" and c[2]["page_size"] == 100 for c in calls)
+
+
+def test_list_agents_follows_next_cursor_across_pages(monkeypatch) -> None:
+    calls: list = []
+    pages = {
+        None: {"agents": [{"agent_id": "a1", "name": "One"}], "has_more": True, "next_cursor": "c1"},
+        "c1": {"agents": [{"agent_id": "a2", "name": "Parley's Ghost"}], "has_more": False},
+    }
+    client = _paged_client(monkeypatch, pages, calls)
+
+    assert [a["agent_id"] for a in client.list_agents()] == ["a1", "a2"]
+    assert client.find_agent_by_name("parley's ghost")["agent_id"] == "a2"
+
+
+def test_pagination_rejects_repeated_cursor_and_missing_cursor(monkeypatch) -> None:
+    import pytest
+
+    from agent_rag.elevenlabs import ElevenLabsError
+
+    looping = _paged_client(
+        monkeypatch,
+        {
+            None: {"documents": [{"id": "a"}], "has_more": True, "next_cursor": "c1"},
+            "c1": {"documents": [{"id": "b"}], "has_more": True, "next_cursor": "c1"},
+        },
+        [],
+    )
+    with pytest.raises(ElevenLabsError, match="repeated pagination cursor"):
+        looping.list_knowledge_base_documents()
+
+    missing = _paged_client(monkeypatch, {None: {"agents": [{"agent_id": "a"}], "has_more": True}}, [])
+    with pytest.raises(ElevenLabsError, match="no next_cursor"):
+        missing.list_agents()
+
+
+def test_client_url_quotes_path_parameters(monkeypatch) -> None:
+    from agent_rag.elevenlabs import ElevenLabsClient
+
+    client = ElevenLabsClient("test-key")
+    paths: list[str] = []
+    monkeypatch.setattr(client, "_request", lambda method, path, **kw: paths.append(path) or {})
+
+    client.delete_knowledge_base_document("doc/../x?y=1")
+    client.patch_agent("agent id/1", {})
+    client.get_agent("agent#1")
+    client.simulate_conversation(agent_id="a/b", simulated_user_prompt="hi", criteria=[])
+
+    assert paths == [
+        "/v1/convai/knowledge-base/doc%2F..%2Fx%3Fy%3D1",
+        "/v1/convai/agents/agent%20id%2F1",
+        "/v1/convai/agents/agent%231",
+        "/v1/convai/agents/a%2Fb/simulate-conversation",
+    ]
+
+
+def _write_records(target_dir: Path, records: list[dict]) -> None:
+    (target_dir / "documents.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+def test_sync_without_state_replaces_same_named_remote_doc_instead_of_masking_edits(monkeypatch, tmp_path: Path) -> None:
+    """Regression: lost sync state + existing remote doc used to record the new hash without uploading."""
+    target_dir = make_target_dir(tmp_path)
+    FakeElevenLabsClient.remote_documents = [
+        {"id": "remote-stale", "name": "parley-p-pratt/voice-of-warning-preface", "type": "text"}
+    ]
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+
+    sync_elevenlabs_target(target_dir, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    state = json.loads((target_dir / "sync-state.json").read_text(encoding="utf-8"))
+    assert fake.deleted_documents == ["remote-stale"]
+    assert len(fake.created_documents) == 1
+    assert state["documents"]["voice-of-warning-preface"]["remote_id"] == "doc-1"
+
+
+def test_incremental_sync_reuploads_edited_doc_and_deletes_removed_doc(monkeypatch, tmp_path: Path) -> None:
+    target_dir = make_target_dir(tmp_path)
+    second = {**SAMPLE_RECORD, "id": "second-doc", "title": "Second"}
+    _write_records(target_dir, [SAMPLE_RECORD, second])
+    FakeElevenLabsClient.remote_documents = []
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+    sync_elevenlabs_target(target_dir, api_key="test-key")
+    state = json.loads((target_dir / "sync-state.json").read_text(encoding="utf-8"))
+    FakeElevenLabsClient.remote_documents = [
+        {"id": doc["remote_id"], "name": doc["name"], "type": "text"} for doc in state["documents"].values()
+    ]
+
+    edited = {**SAMPLE_RECORD, "text": SAMPLE_RECORD["text"] + " Edited."}
+    _write_records(target_dir, [edited])
+    result = sync_elevenlabs_target(target_dir, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    assert result.recreated_documents == 1
+    assert result.deleted_documents == 1
+    assert sorted(fake.deleted_documents) == sorted(d["remote_id"] for d in state["documents"].values())
+    assert len(fake.created_documents) == 1
+    assert "Edited." in fake.created_documents[0]["text"]
+
+
+def test_sync_elevenlabs_subject_rebuild_preserves_state_and_forces_remote_replacement(monkeypatch, tmp_path: Path) -> None:
+    import agent_rag.elevenlabs as elevenlabs
+    subject_dir = tmp_path / "subjects" / "parley-p-pratt"
+    clean_dir = subject_dir / "clean" / "primary"
+    clean_dir.mkdir(parents=True)
+    (subject_dir / "profile.yaml").write_text(
+        "id: parley-p-pratt\ndisplay_name: Parley P. Pratt\ncanonical_name: Parley Parker Pratt\nsummary: Apostle.\n",
+        encoding="utf-8",
+    )
+    (subject_dir / "sources.yaml").write_text(
+        "sources:\n"
+        "  - id: voice-of-warning-1837\n    title: A Voice of Warning\n    author: Parley P. Pratt\n"
+        "    source_type: primary\n    genre: treatise\n    url: https://example.org/vow\n    rights: public_domain\n",
+        encoding="utf-8",
+    )
+    valid_document = (
+        "---\ndocument_id: voice-of-warning-preface\nsource_id: voice-of-warning-1837\n"
+        "work_title: A Voice of Warning\ndocument_title: Preface excerpt\nauthor: Parley P. Pratt\n"
+        "source_type: primary\n---\nThe author has hundreds of people bearing witness to this work.\n"
+    )
+    doc_path = clean_dir / "voice-of-warning-preface.md"
+    doc_path.write_text(valid_document, encoding="utf-8")
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+
+    # First sync populates state + widget.
+    FakeElevenLabsClient.remote_documents = []
+    first = elevenlabs.sync_elevenlabs_subject(subject_dir, api_key="test-key")
+    state_path = first.state_path
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["agent"]["agent_id"] == "agent-test-1"
+    kept_doc_id = state["documents"]["voice-of-warning-preface"]["remote_id"]
+
+    # Corpus is edited; remote also holds a duplicate and a removed corpus doc, plus an unrelated doc.
+    doc_path.write_text(valid_document.replace("hundreds of people", "thousands of people"), encoding="utf-8")
+    FakeElevenLabsClient.remote_documents = [
+        {"id": kept_doc_id, "name": "parley-p-pratt/voice-of-warning-preface", "type": "text"},
+        {"id": "dup-1", "name": "parley-p-pratt/voice-of-warning-preface", "type": "text"},
+        {"id": "gone-1", "name": "parley-p-pratt/removed-doc", "type": "text"},
+        {"id": "other-1", "name": "someone-else/doc", "type": "text"},
+    ]
+    result = elevenlabs.sync_elevenlabs_subject(subject_dir, rebuild=True, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    new_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert sorted(fake.deleted_documents) == sorted([kept_doc_id, "dup-1", "gone-1"])
+    assert "other-1" not in fake.deleted_documents
+    assert len(fake.created_documents) == 1
+    assert "thousands of people" in fake.created_documents[0]["text"]
+    assert result.created_documents == 1
+    assert result.deleted_documents == 3
+    # State (and thus the agent) survived the rebuild: the agent is patched, not duplicated.
+    assert new_state["agent"]["agent_id"] == "agent-test-1"
+    assert fake.created_agents == []
+    assert fake.patched_agents and fake.patched_agents[0][0] == "agent-test-1"
+    assert (state_path.parent / "widget.html").exists()
