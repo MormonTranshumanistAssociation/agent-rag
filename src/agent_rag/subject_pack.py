@@ -54,12 +54,12 @@ def _validate_year(value: Any, field_name: str, context: str, errors: List[str])
 def _load_profile(subject_dir: Path) -> SubjectProfile:
     data = _read_yaml(subject_dir / "profile.yaml")
     return SubjectProfile(
-        id=str(data.get("id", "")).strip(),
-        display_name=str(data.get("display_name", "")).strip(),
-        canonical_name=str(data.get("canonical_name", "")).strip(),
+        id=str(data.get("id") or "").strip(),
+        display_name=str(data.get("display_name") or "").strip(),
+        canonical_name=str(data.get("canonical_name") or "").strip(),
         birth_year=_coerce_year(data.get("birth_year")),
         death_year=_coerce_year(data.get("death_year")),
-        summary=str(data.get("summary", "")).strip(),
+        summary=str(data.get("summary") or "").strip(),
     )
 
 
@@ -79,14 +79,14 @@ def _load_sources(subject_dir: Path) -> Dict[str, SourceRecord]:
         if not isinstance(item, dict):
             raise ValueError(f"source #{index} in sources.yaml must be a mapping/object")
         source = SourceRecord(
-            id=str(item.get("id", "")).strip(),
-            title=str(item.get("title", "")).strip(),
-            author=str(item.get("author", "")).strip(),
+            id=str(item.get("id") or "").strip(),
+            title=str(item.get("title") or "").strip(),
+            author=str(item.get("author") or "").strip(),
             publication_year=_coerce_year(item.get("publication_year")),
-            source_type=str(item.get("source_type", "")).strip(),
-            genre=str(item.get("genre", "")).strip(),
-            url=str(item.get("url", "")).strip(),
-            rights=str(item.get("rights", "")).strip(),
+            source_type=str(item.get("source_type") or "").strip(),
+            genre=str(item.get("genre") or "").strip(),
+            url=str(item.get("url") or "").strip(),
+            rights=str(item.get("rights") or "").strip(),
             extra={k: v for k, v in item.items() if k not in REQUIRED_SOURCE_FIELDS | {"publication_year"}},
         )
         result[source.id] = source
@@ -107,13 +107,13 @@ def _load_documents(subject_dir: Path) -> List[DocumentRecord]:
         metadata, body = _parse_front_matter(raw_text)
         documents.append(
             DocumentRecord(
-                document_id=str(metadata.get("document_id", "")).strip(),
-                source_id=str(metadata.get("source_id", "")).strip(),
-                work_title=str(metadata.get("work_title", "")).strip(),
-                document_title=str(metadata.get("document_title", "")).strip(),
-                author=str(metadata.get("author", "")).strip(),
+                document_id=str(metadata.get("document_id") or "").strip(),
+                source_id=str(metadata.get("source_id") or "").strip(),
+                work_title=str(metadata.get("work_title") or "").strip(),
+                document_title=str(metadata.get("document_title") or "").strip(),
+                author=str(metadata.get("author") or "").strip(),
                 composed_year=_coerce_year(metadata.get("composed_year")),
-                source_type=str(metadata.get("source_type", "")).strip(),
+                source_type=str(metadata.get("source_type") or "").strip(),
                 text=normalize_text(body),
                 path=path,
                 metadata={k: v for k, v in metadata.items() if k not in REQUIRED_DOCUMENT_FIELDS | {"composed_year"}},
@@ -196,16 +196,16 @@ def validate_subject_pack(subject_dir: Path | str) -> List[str]:
         )
         if missing_fields:
             errors.append(f"source #{index} is missing required fields: {', '.join(missing_fields)}")
-        source_id = str(item.get("id", "")).strip()
+        source_id = str(item.get("id") or "").strip()
         if source_id in seen_source_ids:
             errors.append(f"Duplicate source id: {source_id}")
         if source_id:
             seen_source_ids.add(source_id)
             source_metadata[source_id] = {
-                "author": str(item.get("author", "")).strip(),
-                "source_type": str(item.get("source_type", "")).strip(),
+                "author": str(item.get("author") or "").strip(),
+                "source_type": str(item.get("source_type") or "").strip(),
             }
-        source_type = str(item.get("source_type", "")).strip()
+        source_type = str(item.get("source_type") or "").strip()
         if source_type and source_type not in VALID_SOURCE_TYPES:
             errors.append(f"Source '{source_id or index}' has invalid source_type '{source_type}'")
         _validate_year(item.get("publication_year"), "publication_year", f"Source '{source_id or index}'", errors)
@@ -228,12 +228,12 @@ def validate_subject_pack(subject_dir: Path | str) -> List[str]:
             errors.append(f"Document {path.name} front matter must contain a mapping/object")
             continue
 
-        document_id = str(metadata.get("document_id", "")).strip()
-        source_id = str(metadata.get("source_id", "")).strip()
-        work_title = str(metadata.get("work_title", "")).strip()
-        document_title = str(metadata.get("document_title", "")).strip()
-        author = str(metadata.get("author", "")).strip()
-        source_type = str(metadata.get("source_type", "")).strip()
+        document_id = str(metadata.get("document_id") or "").strip()
+        source_id = str(metadata.get("source_id") or "").strip()
+        work_title = str(metadata.get("work_title") or "").strip()
+        document_title = str(metadata.get("document_title") or "").strip()
+        author = str(metadata.get("author") or "").strip()
+        source_type = str(metadata.get("source_type") or "").strip()
         text = normalize_text(body)
 
         raw_document_fields = {

@@ -497,3 +497,104 @@ def test_sync_elevenlabs_subject_rebuild_preserves_state_and_forces_remote_repla
     assert fake.created_agents == []
     assert fake.patched_agents and fake.patched_agents[0][0] == "agent-test-1"
     assert (state_path.parent / "widget.html").exists()
+
+
+def _write_saved_state(target_dir: Path, documents: dict) -> None:
+    (target_dir / "sync-state.json").write_text(json.dumps({"documents": documents}), encoding="utf-8")
+
+
+def test_sync_missing_saved_remote_id_with_matching_hash_replaces_stale_same_named_doc(monkeypatch, tmp_path: Path) -> None:
+    """A saved remote_id absent remotely must never adopt a same-named remote doc of unknown text."""
+    target_dir = make_target_dir(tmp_path)
+    _write_saved_state(
+        target_dir,
+        {
+            "voice-of-warning-preface": {
+                "remote_id": "gone-remote-id",
+                "name": "parley-p-pratt/voice-of-warning-preface",
+                "type": "text",
+                "content_hash": document_content_hash(SAMPLE_RECORD),
+            }
+        },
+    )
+    FakeElevenLabsClient.remote_documents = [
+        {"id": "remote-stale", "name": "parley-p-pratt/voice-of-warning-preface", "type": "text"}
+    ]
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+
+    result = sync_elevenlabs_target(target_dir, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    state = json.loads((target_dir / "sync-state.json").read_text(encoding="utf-8"))
+    assert fake.deleted_documents == ["remote-stale"]
+    assert len(fake.created_documents) == 1
+    assert fake.created_documents[0]["text"] == build_knowledge_document_text(SAMPLE_RECORD)
+    assert state["documents"]["voice-of-warning-preface"]["remote_id"] == "doc-1"
+    assert result.created_documents == 1
+    assert result.reused_documents == 0
+    assert result.deleted_documents == 1
+
+
+def test_sync_deletes_all_same_named_duplicates_and_counts_them(monkeypatch, tmp_path: Path) -> None:
+    target_dir = make_target_dir(tmp_path)
+    name = "parley-p-pratt/voice-of-warning-preface"
+    FakeElevenLabsClient.remote_documents = [
+        {"id": "dup-1", "name": name, "type": "text"},
+        {"id": "dup-2", "name": name, "type": "text"},
+        {"id": "dup-3", "name": name, "type": "text"},
+        {"id": "other-1", "name": "someone-else/doc", "type": "text"},
+    ]
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+
+    result = sync_elevenlabs_target(target_dir, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    assert sorted(fake.deleted_documents) == ["dup-1", "dup-2", "dup-3"]
+    assert len(fake.created_documents) == 1
+    assert result.created_documents == 1
+    assert result.deleted_documents == 3
+
+
+def test_sync_dedupes_extra_same_named_docs_for_keep_and_recreate_without_rebuild(monkeypatch, tmp_path: Path) -> None:
+    target_dir = make_target_dir(tmp_path)
+    second = {**SAMPLE_RECORD, "id": "second-doc", "title": "Second"}
+    _write_records(target_dir, [SAMPLE_RECORD, second])
+    name_a = "parley-p-pratt/voice-of-warning-preface"
+    name_b = "parley-p-pratt/second-doc"
+    _write_saved_state(
+        target_dir,
+        {
+            "voice-of-warning-preface": {
+                "remote_id": "keep-a",
+                "name": name_a,
+                "type": "text",
+                "content_hash": document_content_hash(SAMPLE_RECORD),
+            },
+            "second-doc": {
+                "remote_id": "old-b",
+                "name": name_b,
+                "type": "text",
+                "content_hash": "stale-hash",
+            },
+        },
+    )
+    FakeElevenLabsClient.remote_documents = [
+        {"id": "dup-a1", "name": name_a, "type": "text"},
+        {"id": "keep-a", "name": name_a, "type": "text"},
+        {"id": "dup-a2", "name": name_a, "type": "text"},
+        {"id": "old-b", "name": name_b, "type": "text"},
+        {"id": "dup-b1", "name": name_b, "type": "text"},
+    ]
+    monkeypatch.setattr("agent_rag.elevenlabs.ElevenLabsClient", FakeElevenLabsClient)
+
+    result = sync_elevenlabs_target(target_dir, api_key="test-key")
+
+    fake = FakeElevenLabsClient.last_instance
+    state = json.loads((target_dir / "sync-state.json").read_text(encoding="utf-8"))
+    assert sorted(fake.deleted_documents) == ["dup-a1", "dup-a2", "dup-b1", "old-b"]
+    assert "keep-a" not in fake.deleted_documents
+    assert state["documents"]["voice-of-warning-preface"]["remote_id"] == "keep-a"
+    assert result.reused_documents == 1
+    assert result.recreated_documents == 1
+    # Duplicates (3) are counted; the recreated document's own superseded remote copy is not.
+    assert result.deleted_documents == 3

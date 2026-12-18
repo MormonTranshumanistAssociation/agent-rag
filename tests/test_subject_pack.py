@@ -382,3 +382,17 @@ def test_build_subject_pack_preserves_elevenlabs_runtime_files_and_drops_stale_e
     assert (target_dir / "manifest.json").exists()
     first_line = (target_dir / "documents.jsonl").read_text(encoding="utf-8").splitlines()[0]
     assert json.loads(first_line)["id"] == "voice-of-warning-preface"
+
+
+def test_validate_subject_pack_treats_explicit_null_source_fields_as_missing_not_none_text(subject_dir: Path) -> None:
+    null_source = (
+        "  - id: null\n    title: Untitled\n    author: null\n    source_type: null\n"
+        "    genre: letter\n    url: https://example.org/x\n    rights: public_domain\n"
+    )
+    (subject_dir / "sources.yaml").write_text(VALID_SOURCES + null_source + null_source, encoding="utf-8")
+
+    errors = validate_subject_pack(subject_dir)
+
+    assert "source #3 is missing required fields: author, id, source_type" in errors
+    assert "source #4 is missing required fields: author, id, source_type" in errors
+    assert not any("None" in error for error in errors), errors

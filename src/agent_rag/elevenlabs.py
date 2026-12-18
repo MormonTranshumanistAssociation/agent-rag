@@ -683,11 +683,10 @@ def sync_elevenlabs_target(
         rebuild_deleted_documents = len(owned_remote_ids)
         remote_documents = kept_remote_documents
         previous_documents = {}
-    remote_documents_by_name = {
-        str(document.get("name")): document
-        for document in remote_documents
-        if document.get("name")
-    }
+    remote_documents_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for document in remote_documents:
+        if document.get("name"):
+            remote_documents_by_name.setdefault(str(document["name"]), []).append(document)
     remote_documents_by_id = {
         str(document.get("id")): document
         for document in remote_documents
@@ -703,14 +702,11 @@ def sync_elevenlabs_target(
         if remote_id and remote_id in remote_documents_by_id:
             previous["name"] = remote_documents_by_id[remote_id].get("name", record_name)
             continue
-        existing_remote = remote_documents_by_name.get(record_name)
-        if existing_remote:
-            previous["remote_id"] = existing_remote["id"]
-            previous["name"] = existing_remote.get("name", record_name)
-            previous["type"] = existing_remote.get("type", "text")
-        else:
-            previous.pop("remote_id", None)
-            previous["name"] = record_name
+        # The saved remote document is gone. Never adopt an unknown same-named remote document:
+        # we cannot tell whether its text matches the current record. Route it to "create", which
+        # deletes any stale same-named remote documents and uploads fresh text.
+        previous.pop("remote_id", None)
+        previous["name"] = record_name
 
     previous_state = {**previous_state, "documents": previous_documents}
     operations = plan_sync_operations(records, previous_state)
@@ -721,25 +717,43 @@ def sync_elevenlabs_target(
             client.delete_knowledge_base_document(remote_id)
         previous_documents.pop(document_id, None)
 
+    # Remote documents deleted for replacement/dedupe (beyond planned deletes) count toward
+    # ``deleted_documents``; ``deleted_remote_ids`` guards against deleting one twice.
+    replaced_deleted_documents = 0
+    deleted_remote_ids: set[str] = set()
+
+    def delete_same_named_remote_documents(record_name: str, keep_remote_id: str = "") -> None:
+        nonlocal replaced_deleted_documents
+        for remote_document in remote_documents_by_name.pop(record_name, []):
+            duplicate_id = str(remote_document.get("id") or "").strip()
+            if not duplicate_id or duplicate_id == keep_remote_id or duplicate_id in deleted_remote_ids:
+                continue
+            client.delete_knowledge_base_document(duplicate_id)
+            deleted_remote_ids.add(duplicate_id)
+            replaced_deleted_documents += 1
+
     synced_documents: Dict[str, Dict[str, Any]] = {}
     for document_id in operations["keep"]:
         synced_documents[document_id] = dict(previous_documents[document_id])
+        # Clean up duplicate same-named remote documents left behind by older unpaginated runs.
+        delete_same_named_remote_documents(
+            _record_name(subject_id, records_by_id[document_id]),
+            keep_remote_id=str(previous_documents[document_id].get("remote_id") or "").strip(),
+        )
 
     for document_id in operations["recreate"]:
-        remote_id = previous_documents[document_id].get("remote_id")
+        remote_id = str(previous_documents[document_id].get("remote_id") or "").strip()
         if remote_id:
             client.delete_knowledge_base_document(remote_id)
-        record_name = _record_name(subject_id, records_by_id[document_id])
-        remote_documents_by_name.pop(record_name, None)
+            deleted_remote_ids.add(remote_id)
+        delete_same_named_remote_documents(_record_name(subject_id, records_by_id[document_id]))
 
     for document_id in operations["create"]:
         record = records_by_id[document_id]
         record_name = _record_name(subject_id, record)
         # Never adopt an unknown remote document with the same name: we cannot tell whether its
         # text matches the current record, and recording the new content hash would mask edits.
-        existing_remote = remote_documents_by_name.pop(record_name, None)
-        if existing_remote and existing_remote.get("id"):
-            client.delete_knowledge_base_document(str(existing_remote["id"]))
+        delete_same_named_remote_documents(record_name)
         created = client.create_text_document(
             name=record_name,
             text=build_knowledge_document_text(record),
@@ -838,7 +852,7 @@ def sync_elevenlabs_target(
         created_documents=len(operations["create"]),
         recreated_documents=len(operations["recreate"]),
         reused_documents=len(operations["keep"]),
-        deleted_documents=len(operations["delete"]) + rebuild_deleted_documents,
+        deleted_documents=len(operations["delete"]) + rebuild_deleted_documents + replaced_deleted_documents,
         rag_indexed_documents=len(locators),
         agent_id=agent_id,
         agent_name=agent_name,
