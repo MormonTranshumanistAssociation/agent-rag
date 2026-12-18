@@ -130,6 +130,14 @@ DEFAULT_PARLEY_EVAL_SCENARIOS = [
 ]
 
 
+DEFAULT_PAGE_SIZE = 100
+
+
+def _quote_path(value: Any) -> str:
+    """URL-quote a single path segment (ids must never be able to add ``/`` or ``?``)."""
+    return parse.quote(str(value), safe="")
+
+
 class ElevenLabsError(RuntimeError):
     """Raised when the ElevenLabs API returns an error."""
 
@@ -201,15 +209,40 @@ class ElevenLabsClient:
             return {}
         return json.loads(payload.decode("utf-8"))
 
+    def _paginate(self, path: str, item_keys: Sequence[str], *, page_size: int = DEFAULT_PAGE_SIZE) -> List[Dict[str, Any]]:
+        """Collect every item from a cursor-paginated list endpoint (``has_more`` / ``next_cursor``)."""
+        items: List[Dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        while True:
+            response = self._request("GET", path, query={"page_size": page_size, "cursor": cursor})
+            if not isinstance(response, dict):
+                break
+            for key in item_keys:
+                page_items = response.get(key)
+                if page_items:
+                    items.extend(page_items)
+                    break
+            if not response.get("has_more"):
+                break
+            next_cursor = response.get("next_cursor")
+            if not next_cursor:
+                raise ElevenLabsError(f"GET {path} reported has_more but returned no next_cursor")
+            next_cursor = str(next_cursor)
+            if next_cursor in seen_cursors or next_cursor == cursor:
+                raise ElevenLabsError(f"GET {path} returned a repeated pagination cursor: {next_cursor}")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return items
+
     def list_knowledge_base_documents(self) -> List[Dict[str, Any]]:
-        response = self._request("GET", "/v1/convai/knowledge-base")
-        return list(response.get("documents", []))
+        return self._paginate("/v1/convai/knowledge-base", ("documents",))
 
     def create_text_document(self, *, name: str, text: str) -> Dict[str, Any]:
         return self._request("POST", "/v1/convai/knowledge-base/text", json_body={"name": name, "text": text})
 
     def delete_knowledge_base_document(self, documentation_id: str) -> None:
-        self._request("DELETE", f"/v1/convai/knowledge-base/{documentation_id}")
+        self._request("DELETE", f"/v1/convai/knowledge-base/{_quote_path(documentation_id)}")
 
     def create_rag_indexes(self, document_ids: Sequence[str], *, model: str = DEFAULT_ELEVENLABS_EMBEDDING_MODEL) -> Any:
         items = [
@@ -225,10 +258,7 @@ class ElevenLabsClient:
         return responses
 
     def list_agents(self) -> List[Dict[str, Any]]:
-        response = self._request("GET", "/v1/convai/agents")
-        if isinstance(response, dict):
-            return list(response.get("agents") or response.get("items") or [])
-        return []
+        return self._paginate("/v1/convai/agents", ("agents", "items"))
 
     def find_agent_by_name(self, name: str) -> Dict[str, Any] | None:
         normalized = name.strip().lower()
@@ -241,10 +271,10 @@ class ElevenLabsClient:
         return self._request("POST", "/v1/convai/agents/create", json_body=dict(payload))
 
     def patch_agent(self, agent_id: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
-        return self._request("PATCH", f"/v1/convai/agents/{agent_id}", json_body=dict(payload))
+        return self._request("PATCH", f"/v1/convai/agents/{_quote_path(agent_id)}", json_body=dict(payload))
 
     def get_agent(self, agent_id: str) -> Dict[str, Any]:
-        return self._request("GET", f"/v1/convai/agents/{agent_id}")
+        return self._request("GET", f"/v1/convai/agents/{_quote_path(agent_id)}")
 
     def simulate_conversation(
         self,
@@ -269,7 +299,7 @@ class ElevenLabsClient:
         }
         return self._request(
             "POST",
-            f"/v1/convai/agents/{agent_id}/simulate-conversation",
+            f"/v1/convai/agents/{_quote_path(agent_id)}/simulate-conversation",
             json_body=body,
         )
 
@@ -614,7 +644,14 @@ def sync_elevenlabs_target(
     voice_id: str | None = None,
     voice_name: str | None = None,
     state_filename: str = DEFAULT_SYNC_STATE_FILENAME,
+    rebuild: bool = False,
 ) -> ElevenLabsSyncResult:
+    """Sync a built ElevenLabs export to the remote knowledge base and agent.
+
+    With ``rebuild=True`` every remote document belonging to this subject (``<subject_id>/...``,
+    including duplicates and documents no longer in the corpus) is deleted and every local
+    document is re-uploaded. The agent recorded in the sync state is preserved.
+    """
     client = ElevenLabsClient(_require_api_key(api_key))
     records = load_elevenlabs_target_records(target_dir)
     state_path = target_dir / state_filename
@@ -623,11 +660,33 @@ def sync_elevenlabs_target(
     subject_id = _load_subject_id(target_dir)
     records_by_id = {str(record.get("id")): record for record in records}
     remote_documents = client.list_knowledge_base_documents()
-    remote_documents_by_name = {
-        str(document.get("name")): document
-        for document in remote_documents
-        if document.get("name")
-    }
+    rebuild_deleted_documents = 0
+    if rebuild:
+        # Force remote replacement: drop everything we own remotely (by name prefix), forget the
+        # recorded hashes/ids, and let every local document take the create path.
+        subject_prefix = f"{subject_id}/"
+        owned_remote_ids: List[str] = []
+        kept_remote_documents: List[Dict[str, Any]] = []
+        state_remote_ids = {
+            str(previous.get("remote_id") or "").strip() for previous in previous_documents.values()
+        }
+        for document in remote_documents:
+            remote_id = str(document.get("id") or "").strip()
+            owned = str(document.get("name") or "").startswith(subject_prefix) or remote_id in state_remote_ids
+            if remote_id and owned:
+                if remote_id not in owned_remote_ids:
+                    owned_remote_ids.append(remote_id)
+            else:
+                kept_remote_documents.append(document)
+        for remote_id in owned_remote_ids:
+            client.delete_knowledge_base_document(remote_id)
+        rebuild_deleted_documents = len(owned_remote_ids)
+        remote_documents = kept_remote_documents
+        previous_documents = {}
+    remote_documents_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for document in remote_documents:
+        if document.get("name"):
+            remote_documents_by_name.setdefault(str(document["name"]), []).append(document)
     remote_documents_by_id = {
         str(document.get("id")): document
         for document in remote_documents
@@ -643,14 +702,11 @@ def sync_elevenlabs_target(
         if remote_id and remote_id in remote_documents_by_id:
             previous["name"] = remote_documents_by_id[remote_id].get("name", record_name)
             continue
-        existing_remote = remote_documents_by_name.get(record_name)
-        if existing_remote:
-            previous["remote_id"] = existing_remote["id"]
-            previous["name"] = existing_remote.get("name", record_name)
-            previous["type"] = existing_remote.get("type", "text")
-        else:
-            previous.pop("remote_id", None)
-            previous["name"] = record_name
+        # The saved remote document is gone. Never adopt an unknown same-named remote document:
+        # we cannot tell whether its text matches the current record. Route it to "create", which
+        # deletes any stale same-named remote documents and uploads fresh text.
+        previous.pop("remote_id", None)
+        previous["name"] = record_name
 
     previous_state = {**previous_state, "documents": previous_documents}
     operations = plan_sync_operations(records, previous_state)
@@ -661,28 +717,47 @@ def sync_elevenlabs_target(
             client.delete_knowledge_base_document(remote_id)
         previous_documents.pop(document_id, None)
 
+    # Remote documents deleted for replacement/dedupe (beyond planned deletes) count toward
+    # ``deleted_documents``; ``deleted_remote_ids`` guards against deleting one twice.
+    replaced_deleted_documents = 0
+    deleted_remote_ids: set[str] = set()
+
+    def delete_same_named_remote_documents(record_name: str, keep_remote_id: str = "") -> None:
+        nonlocal replaced_deleted_documents
+        for remote_document in remote_documents_by_name.pop(record_name, []):
+            duplicate_id = str(remote_document.get("id") or "").strip()
+            if not duplicate_id or duplicate_id == keep_remote_id or duplicate_id in deleted_remote_ids:
+                continue
+            client.delete_knowledge_base_document(duplicate_id)
+            deleted_remote_ids.add(duplicate_id)
+            replaced_deleted_documents += 1
+
     synced_documents: Dict[str, Dict[str, Any]] = {}
     for document_id in operations["keep"]:
         synced_documents[document_id] = dict(previous_documents[document_id])
+        # Clean up duplicate same-named remote documents left behind by older unpaginated runs.
+        delete_same_named_remote_documents(
+            _record_name(subject_id, records_by_id[document_id]),
+            keep_remote_id=str(previous_documents[document_id].get("remote_id") or "").strip(),
+        )
 
     for document_id in operations["recreate"]:
-        remote_id = previous_documents[document_id].get("remote_id")
+        remote_id = str(previous_documents[document_id].get("remote_id") or "").strip()
         if remote_id:
             client.delete_knowledge_base_document(remote_id)
-        record_name = _record_name(subject_id, records_by_id[document_id])
-        remote_documents_by_name.pop(record_name, None)
+            deleted_remote_ids.add(remote_id)
+        delete_same_named_remote_documents(_record_name(subject_id, records_by_id[document_id]))
 
     for document_id in operations["create"]:
         record = records_by_id[document_id]
         record_name = _record_name(subject_id, record)
-        existing_remote = remote_documents_by_name.get(record_name)
-        if existing_remote:
-            created = {"id": existing_remote["id"], "name": existing_remote.get("name", record_name)}
-        else:
-            created = client.create_text_document(
-                name=record_name,
-                text=build_knowledge_document_text(record),
-            )
+        # Never adopt an unknown remote document with the same name: we cannot tell whether its
+        # text matches the current record, and recording the new content hash would mask edits.
+        delete_same_named_remote_documents(record_name)
+        created = client.create_text_document(
+            name=record_name,
+            text=build_knowledge_document_text(record),
+        )
         synced_documents[document_id] = {
             "remote_id": created["id"],
             "name": created.get("name") or record_name,
@@ -777,7 +852,7 @@ def sync_elevenlabs_target(
         created_documents=len(operations["create"]),
         recreated_documents=len(operations["recreate"]),
         reused_documents=len(operations["keep"]),
-        deleted_documents=len(operations["delete"]),
+        deleted_documents=len(operations["delete"]) + rebuild_deleted_documents + replaced_deleted_documents,
         rag_indexed_documents=len(locators),
         agent_id=agent_id,
         agent_name=agent_name,
@@ -803,12 +878,11 @@ def sync_elevenlabs_subject(
     target_dir = resolved_output_dir / "targets" / "elevenlabs"
     if rebuild or not target_dir.exists():
         build_subject_pack(subject_dir, output_dir=resolved_output_dir, targets=["elevenlabs"])
-    if rebuild:
-        state_path = target_dir / DEFAULT_SYNC_STATE_FILENAME
-        if state_path.exists():
-            state_path.unlink()
+    # Keep sync-state.json on rebuild: it carries the agent id and voice. Rebuild forces remote
+    # document replacement inside sync_elevenlabs_target instead of discarding the state.
     return sync_elevenlabs_target(
         target_dir,
+        rebuild=rebuild,
         api_key=api_key,
         agent_name=agent_name,
         voice_id=voice_id,

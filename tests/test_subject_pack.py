@@ -314,3 +314,85 @@ def test_build_subject_pack_rejects_output_dir_nested_under_source_prompts(subje
         build_subject_pack(subject_dir, output_dir=nested_output_dir)
 
     assert not nested_output_dir.exists()
+
+
+def test_validate_subject_pack_reports_non_mapping_source_entries(subject_dir: Path) -> None:
+    (subject_dir / "sources.yaml").write_text(
+        VALID_SOURCES + "  - just a string\n  - 42\n  - null\n  - [nested, list]\n",
+        encoding="utf-8",
+    )
+
+    errors = validate_subject_pack(subject_dir)
+
+    assert "source #3 must be a mapping/object, got str" in errors
+    assert "source #4 must be a mapping/object, got int" in errors
+    assert "source #5 must be a mapping/object, got NoneType" in errors
+    assert "source #6 must be a mapping/object, got list" in errors
+
+
+def test_validate_subject_pack_rejects_whitespace_only_required_source_fields(subject_dir: Path) -> None:
+    (subject_dir / "sources.yaml").write_text(
+        VALID_SOURCES.replace("title: A Voice of Warning", "title: '   '").replace(
+            "rights: public_domain\n  - id: autobiography-1888", "rights: \"\\t\"\n  - id: autobiography-1888"
+        ),
+        encoding="utf-8",
+    )
+
+    errors = validate_subject_pack(subject_dir)
+
+    assert "source #1 is missing required fields: rights, title" in errors
+
+
+def test_build_subject_pack_rejects_invalid_sources_instead_of_crashing(subject_dir: Path, tmp_path: Path) -> None:
+    (subject_dir / "sources.yaml").write_text(VALID_SOURCES + "  - oops\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="source #3 must be a mapping/object"):
+        build_subject_pack(subject_dir, output_dir=tmp_path / "build")
+
+
+def test_load_subject_pack_raises_clean_error_for_non_mapping_source(subject_dir: Path) -> None:
+    from agent_rag.subject_pack import load_subject_pack
+
+    (subject_dir / "sources.yaml").write_text(VALID_SOURCES + "  - oops\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="source #3 in sources.yaml must be a mapping/object"):
+        load_subject_pack(subject_dir)
+
+
+def test_build_subject_pack_preserves_elevenlabs_runtime_files_and_drops_stale_exports(
+    subject_dir: Path, tmp_path: Path
+) -> None:
+    output_dir = tmp_path / "build"
+    build_subject_pack(subject_dir, output_dir=output_dir, targets=["elevenlabs"])
+    target_dir = output_dir / "targets" / "elevenlabs"
+    (target_dir / "sync-state.json").write_text('{"documents": {"a": {"remote_id": "r1"}}}', encoding="utf-8")
+    (target_dir / "widget.html").write_text("<html></html>", encoding="utf-8")
+    (target_dir / "eval-results.json").write_text("[]", encoding="utf-8")
+    (target_dir / "stale.jsonl").write_text("old\n", encoding="utf-8")
+    (target_dir / "stale-dir").mkdir()
+    (target_dir / "documents.jsonl").write_text("corrupted\n", encoding="utf-8")
+
+    build_subject_pack(subject_dir, output_dir=output_dir, targets=["elevenlabs"])
+
+    assert json.loads((target_dir / "sync-state.json").read_text(encoding="utf-8"))["documents"]["a"]["remote_id"] == "r1"
+    assert (target_dir / "widget.html").read_text(encoding="utf-8") == "<html></html>"
+    assert (target_dir / "eval-results.json").read_text(encoding="utf-8") == "[]"
+    assert not (target_dir / "stale.jsonl").exists()
+    assert not (target_dir / "stale-dir").exists()
+    assert (target_dir / "manifest.json").exists()
+    first_line = (target_dir / "documents.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    assert json.loads(first_line)["id"] == "voice-of-warning-preface"
+
+
+def test_validate_subject_pack_treats_explicit_null_source_fields_as_missing_not_none_text(subject_dir: Path) -> None:
+    null_source = (
+        "  - id: null\n    title: Untitled\n    author: null\n    source_type: null\n"
+        "    genre: letter\n    url: https://example.org/x\n    rights: public_domain\n"
+    )
+    (subject_dir / "sources.yaml").write_text(VALID_SOURCES + null_source + null_source, encoding="utf-8")
+
+    errors = validate_subject_pack(subject_dir)
+
+    assert "source #3 is missing required fields: author, id, source_type" in errors
+    assert "source #4 is missing required fields: author, id, source_type" in errors
+    assert not any("None" in error for error in errors), errors
